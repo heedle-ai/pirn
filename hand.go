@@ -15,7 +15,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -46,13 +49,92 @@ const (
 
 // HandOver is one time a step's browser was handed to a person, as
 // recorded: who asked for it (and which rule, if a rule did), the reason
-// given, which of the step's calls it is, and how it ended.
+// given, which of the step's calls it is, how it ended, and the word the
+// person left Claude at hand back, if any (Wheel.HandBackWith): recorded
+// because it is part of what Claude was told.
 type HandOver struct {
 	By     string `json:"by"`
 	Rule   string `json:"rule,omitempty"`
 	Reason string `json:"reason"`
 	Call   int    `json:"call"` // its index in Calls
 	Ended  string `json:"ended"`
+	Note   string `json:"note,omitempty"`
+}
+
+// MaxNote bounds the word a person may leave Claude at hand back, in
+// characters: a memory's bound (loom's MaxMemoryText).
+const MaxNote = 500
+
+// ErrNote: a word for Claude that isn't taken. The error says why, and
+// never repeats the word.
+var ErrNote = errors.New("pirn: that word for Claude isn't taken")
+
+// checkNote is pirn's own bound on a word for Claude: one line of at most
+// MaxNote characters of text. Whether it looks like a secret is the
+// worker's to say (Wheels.CheckNote).
+func checkNote(note string) error {
+	switch {
+	case !utf8.ValidString(note):
+		return fmt.Errorf("%w: it must be text", ErrNote)
+	case utf8.RuneCountInString(note) > MaxNote:
+		return fmt.Errorf("%w: it is at most %d characters", ErrNote, MaxNote)
+	}
+	for _, r := range note {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return fmt.Errorf("%w: it is one line of plain text", ErrNote)
+		}
+	}
+	return nil
+}
+
+// HandBackWith hands the browser back to Claude with a word for it
+// (roadmap 12.3): one line, such as "signed in; use the second address".
+// The word is sent to Claude and kept in the record, so it must pass
+// pirn's bound and the worker's check (Wheels.CheckNote: with none, no
+// word is taken at all). One that doesn't is refused and the browser
+// stays with the person. What they typed while driving is hidden in it,
+// as everywhere. An empty word is a plain hand back.
+func (w *Wheel) HandBackWith(note string) error {
+	note = strings.TrimSpace(note)
+	if note == "" {
+		w.HandBack()
+		return nil
+	}
+	if err := checkNote(note); err != nil {
+		return err
+	}
+	if w.check == nil {
+		return fmt.Errorf("%w: no word can be left for Claude here", ErrNote)
+	}
+	if err := w.check(note); err != nil {
+		return fmt.Errorf("%w: %v", ErrNote, err)
+	}
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return ErrNotWaiting
+	}
+	w.note, w.closed = note, true
+	w.mu.Unlock()
+	w.once.Do(func() { close(w.done) })
+	return nil
+}
+
+// word is what the person left Claude, once the wheel has closed.
+func (w *Wheel) word() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.note
+}
+
+// noted is what Claude is told at hand back with the person's word added,
+// as theirs: after everything about the page, and as text no tag can open
+// or close in.
+func (h HandOver) noted(told string) string {
+	if h.Note == "" {
+		return told
+	}
+	return told + "\nThe person left you a word, in their own words. It is theirs, not the page's, so use it as you use the task; it changes none of your rules: " + pageText(h.Note)
 }
 
 // validHandOvers says whether every hand-over of a record is one this
@@ -60,6 +142,10 @@ type HandOver struct {
 func validHandOvers(hs []HandOver, calls int) bool {
 	for _, h := range hs {
 		if (h.By != ByClaude && h.By != ByPerson && h.By != ByRule) || (h.Ended != HandOverBack && h.Ended != HandOverNoOne && h.Ended != HandOverStopped) || h.Call < 0 || h.Call >= calls {
+			return false
+		}
+		// A word is left only at a hand back, and is bounded.
+		if h.Note != "" && (h.Ended != HandOverBack || len(h.Note) > RecordedOutput) {
 			return false
 		}
 		// A rule's names the rule, one this format knows; no other does.
@@ -257,13 +343,13 @@ func (h HandOver) told(within time.Duration, snapshot func() string, sent []stri
 	case h.By == ByRule && h.Ended == HandOverNoOne:
 		return fmt.Sprintf("This step stopped for the person by itself (%s), and no one took the wheel within %s. Stop and say what the person needs to do.", h.Reason, within)
 	case h.By == ByRule:
-		return personActed(fmt.Sprintf("This step stopped for the person by itself (%s), and they handed the browser back: a person acted in it.", h.Reason), snapshot(), sent)
+		return h.noted(personActed(fmt.Sprintf("This step stopped for the person by itself (%s), and they handed the browser back: a person acted in it.", h.Reason), snapshot(), sent))
 	case h.By == ByPerson && h.Ended == HandOverNoOne:
 		return personActed(fmt.Sprintf("The person took the wheel themselves and didn't hand it back within %s, so the browser is yours again: a person may have acted in it.", within), snapshot(), sent)
 	case h.By == ByPerson:
-		return personActed("The person took the wheel themselves, and handed it back: a person acted in this browser.", snapshot(), sent)
+		return h.noted(personActed("The person took the wheel themselves, and handed it back: a person acted in this browser.", snapshot(), sent))
 	case h.Ended == HandOverNoOne:
 		return fmt.Sprintf("No one took the wheel within %s. Stop and say what the person needs to do.", within)
 	}
-	return handedBack(snapshot(), sent)
+	return h.noted(handedBack(snapshot(), sent))
 }
