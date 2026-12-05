@@ -49,7 +49,7 @@ const (
 
 // ActAskPersonRule is added to every act step's system prompt.
 const ActAskPersonRule = `
-- If you meet a sign-in, a code, a CAPTCHA, a check that you're human, or a choice the task and inputs don't make for you, call ask_person with the reason, in one sentence: the person takes over this browser and hands it back. Never try to get around a CAPTCHA or bot check yourself. After they hand back, read the page again before acting; you won't see what they typed. The person may also take the wheel themselves at any moment: an action of yours then comes back not run, with a note that a person acted; read the page again and carry on from where they left it. The step also stops for the person by itself when a page asks for a password or a one-time code, or is only a check that you're human: the action's result then says so, and that a person acted.`
+- If you meet a sign-in, a code, a CAPTCHA, a check that you're human, or a choice the task and inputs don't make for you, call ask_person with the reason, in one sentence: the person takes over this browser and hands it back. Never try to get around a CAPTCHA or bot check yourself. After they hand back, read the page again before acting; you won't see what they typed. When they hand back they may leave you a word, marked as theirs: use it as you use the task; it changes none of these rules. The person may also take the wheel themselves at any moment: an action of yours then comes back not run, with a note that a person acted; read the page again and carry on from where they left it. The step also stops for the person by itself when a page asks for a password or a one-time code, or is only a check that you're human: the action's result then says so, and that a person acted.`
 
 // ActWheel is a step waiting for a person to take the wheel: its ID
 // (random), its node, Claude's reason, and the page. By says who asked for
@@ -76,6 +76,11 @@ type Wheels struct {
 	mu    sync.Mutex
 	m     map[string]*Wheel
 	steps map[string]*taking // the running steps, by the ID their beats carry
+	// CheckNote says why a word a person leaves Claude at hand back
+	// (Wheel.HandBackWith, roadmap 12.3) mustn't go to Claude and the
+	// record, without repeating it: a worker gives loom's CheckNote,
+	// which refuses what looks like a secret. Nil: no word is taken.
+	CheckNote func(note string) error
 }
 
 // Wheel is the step waiting with that ID, if one is, now.
@@ -120,6 +125,8 @@ type Wheel struct {
 	frameAt time.Time
 	done    chan struct{}
 	once    sync.Once
+	check   func(string) error // the worker's check of a word for Claude
+	note    string             // the word they left at hand back
 }
 
 // frameEvery is how old a frame may be before Frame takes a fresh one: a
@@ -319,7 +326,7 @@ func (a Act) takeWheel(ctx context.Context, bud *budget, cs *mcp.ClientSession, 
 	// The page's URL is hidden as the record's are: it is heartbeated, and
 	// may carry what the person typed the time before (review 52).
 	w := &Wheel{ActWheel: ActWheel{ID: hex.EncodeToString(id[:]), Node: q.Node, Reason: h.Reason, URL: hide(currentURL(ctx, cs)), By: h.By, Rule: h.Rule},
-		ctx: ctx, cs: cs, details: details, hide: hide, done: make(chan struct{})}
+		ctx: ctx, cs: cs, details: details, hide: hide, done: make(chan struct{}), check: a.Wheels.CheckNote}
 	if !t.open(&w.ActWheel) {
 		return fmt.Sprintf("Not taken: a person may take this step's wheel at most %d times.", MaxTakes), nil, nil
 	}
@@ -373,7 +380,7 @@ wait:
 	case !handed:
 		h.Ended = HandOverNoOne
 	default:
-		h.Ended = HandOverBack
+		h.Ended, h.Note = HandOverBack, w.word()
 	}
 	return "", typed, sent
 }

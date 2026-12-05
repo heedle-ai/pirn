@@ -427,6 +427,7 @@ func (a Act) Run(ctx context.Context, q ActQuestion) (ActResult, error) {
 		if len(typed) > 0 {
 			red = red.withTyped(typed) // hidden from here on, everywhere
 		}
+		h.Note = red.text(h.Note) // what they typed is hidden in their word for Claude too
 		for _, x := range sent {
 			if len(res.SentByYou) < MaxBlockedRequests {
 				res.SentByYou = append(res.SentByYou, x)

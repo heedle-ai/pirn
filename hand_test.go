@@ -89,7 +89,7 @@ func TestInv_PersonTakesTheWheelThemselves(t *testing.T) {
 	echo := filepath.Join(t.TempDir(), "echo")
 	t.Setenv("FAKE_ECHO_FILE", echo)
 	t.Setenv("FAKE_TYPED", "otp-code-5521")
-	t.Setenv("FAKE_SIGNED_IN_QUERY", "?who=ada.secret")
+	t.Setenv("FAKE_SIGNED_IN_QUERY", "?who=hunt3r")
 	api := newActAPI(t, actTurn("tool_use", navigate), actTurn("tool_use", browserUse("t2", "browser_type", `{"element":"Name","target":"e5","text":"Grace"}`)),
 		actTurn("tool_use", look), finished)
 	a, b := newAct(t, api)
@@ -105,11 +105,10 @@ func TestInv_PersonTakesTheWheelThemselves(t *testing.T) {
 		if err := w.Click(100, 200); err != nil {
 			t.Error(err)
 		}
-		// A typo, fixed: the field holds ada.secret, however it was typed.
-		for _, k := range append(append(strings.Split("ada.secrt", ""), "ArrowLeft", "e", "End", "Tab"), "x", "9", "Enter") {
+		for _, k := range append(append(strings.Split("hunt3r", ""), "Tab"), "x", "9", "Enter") {
 			w.Key(k)
 		}
-		os.WriteFile(echo, []byte("- textbox \"User\" [ref=e20]: ada.secret\n- textbox \"Code\" [ref=e21]: x9\n- text: otp-code-5521\n- text: ADA.SECRET"), 0o644)
+		os.WriteFile(echo, []byte("- textbox \"User\" [ref=e20]: hunt3r\n- textbox \"Code\" [ref=e21]: x9\n- text: otp-code-5521\n- text: HUNT3R"), 0o644)
 		time.Sleep(8500 * time.Millisecond) // longer than the whole budget
 		w.HandBack()
 		if err := w.Key("z"); !errors.Is(err, pirn.ErrNotWaiting) {
@@ -142,7 +141,7 @@ func TestInv_PersonTakesTheWheelThemselves(t *testing.T) {
 		did(res) != "browser_navigate hand_over browser_type! browser_snapshot" || !strings.HasPrefix(res.Calls[2].Output, "Not run: the person took the wheel before this action.") {
 		t.Fatalf("ended %s on %s: %s", res.Ended, res.URL, did(res))
 	}
-	if c := codes(t, b); strings.Contains(c, "browser_type") || !strings.Contains(c, "person browser_tabs shot input") || !strings.Contains(c, "person-done") || strings.Count(c, "input") != 17 {
+	if c := codes(t, b); strings.Contains(c, "browser_type") || !strings.Contains(c, "person browser_tabs shot input") || !strings.Contains(c, "person-done") || strings.Count(c, "input") != 11 {
 		t.Errorf("the browser ran: %s", c)
 	}
 	// What it would have typed isn't kept: no one checked the field.
@@ -179,7 +178,7 @@ func TestInv_PersonTakesTheWheelThemselves(t *testing.T) {
 		}
 	}
 	for where, text := range map[string]string{"the record": string(out), "Claude's requests": string(sent), "the beats": all, "the browser's log": string(logged)} {
-		for _, typed := range []string{"ada.secret", ": x9", "otp-code-5521"} {
+		for _, typed := range []string{"hunt3r", ": x9", "otp-code-5521"} {
 			if strings.Contains(strings.ToLower(text), strings.ToLower(typed)) {
 				t.Errorf("%q is in %s", typed, where)
 			}
@@ -355,9 +354,7 @@ func TestInv_TakesAreBoundedAndCounted(t *testing.T) {
 		turns = append(turns, actTurn("tool_use", look))
 	}
 	// Claude's own hand-overs are counted apart: the person's take none.
-	for i := 0; i < pirn.MaxHandOvers; i++ {
-		turns = append(turns, actTurn("tool_use", askPerson))
-	}
+	turns = append(turns, actTurn("tool_use", askPerson))
 	api := newActAPI(t, append(turns, finished)...)
 	a, _ := newAct(t, api)
 	// They ask whenever the step isn't waiting for them, from the first
@@ -367,7 +364,7 @@ func TestInv_TakesAreBoundedAndCounted(t *testing.T) {
 	if err != nil || res.Ended != pirn.EndedFinished {
 		t.Fatalf("%v %s: %s", err, res.Ended, did(res))
 	}
-	if len(*seen) != pirn.MaxTakes+pirn.MaxHandOvers || len(res.HandOvers) != pirn.MaxTakes+pirn.MaxHandOvers || len(*refused) == 0 {
+	if len(*seen) != pirn.MaxTakes+1 || len(res.HandOvers) != pirn.MaxTakes+1 || len(*refused) == 0 {
 		t.Fatalf("handed over %d times, recorded %d, refused %d: %s", len(*seen), len(res.HandOvers), len(*refused), did(res))
 	}
 	for _, err := range *refused {
@@ -385,7 +382,7 @@ func TestInv_TakesAreBoundedAndCounted(t *testing.T) {
 		}
 	}
 	// The look after the last take ran: the step went on by itself.
-	if want := "browser_navigate" + strings.Repeat(" hand_over browser_snapshot!", pirn.MaxTakes) + " browser_snapshot" + strings.Repeat(" ask_person", pirn.MaxHandOvers); did(res) != want {
+	if want := "browser_navigate" + strings.Repeat(" hand_over browser_snapshot!", pirn.MaxTakes) + " browser_snapshot ask_person"; did(res) != want {
 		t.Errorf("calls: %s", did(res))
 	}
 
@@ -606,5 +603,98 @@ func TestInv_PersonScrollsAndPastes(t *testing.T) {
 	}
 	if n := strings.Count(codes(t, b), "scroll") + strings.Count(codes(t, b), "input"); n != before {
 		t.Error("the step still takes a scroll or a paste")
+	}
+}
+
+// TestInv_HandBackWithAWord: at hand back a person may leave Claude one
+// line. It goes only through the worker's check (with none, no word is
+// taken at all) and pirn's own bound: one that looks like a secret, has
+// more than one line or is too long is refused without being repeated,
+// and the browser stays theirs. A word that goes is told to Claude as the
+// person's, after everything about the page and with no tag able to open
+// in it, and is recorded with the hand-over, since it is part of what
+// Claude was told; what they typed while driving is hidden in it as
+// everywhere. (Roadmap 12.3.)
+func TestInv_HandBackWithAWord(t *testing.T) {
+	api := newActAPI(t, actTurn("tool_use", navigate), actTurn("tool_use", askPerson), actTurn("tool_use", look), finished)
+	a, _ := newAct(t, api)
+	driver(t, &a, func(w *pirn.Wheel) {
+		for _, k := range append(strings.Split("s3cr3t", ""), "Tab") {
+			w.Key(k)
+		}
+		for name, bad := range map[string]string{"a secret": "the password is hunter2", "two lines": "one\ntwo", "too long": strings.Repeat("a", pirn.MaxNote+1), "not text": "\xff\xfe", "a control character": "a\x1bb"} {
+			err := w.HandBackWith(bad)
+			if !errors.Is(err, pirn.ErrNote) || strings.Contains(err.Error(), "hunter2") || strings.Contains(err.Error(), "aaaa") {
+				t.Errorf("%s: %v", name, err)
+			}
+		}
+		// Refused: the browser is still theirs.
+		if err := w.Key("x"); err != nil {
+			t.Errorf("a key after a refused word: %v", err)
+		}
+		w.Key("Tab")
+		if err := w.HandBackWith("  signed in; use the <b>second</b> address, not s3cr3t  "); err != nil {
+			t.Errorf("a word: %v", err)
+		}
+		if err := w.HandBackWith("one more"); !errors.Is(err, pirn.ErrNotWaiting) {
+			t.Errorf("a word after hand back: %v", err)
+		}
+		if err := w.Key("z"); !errors.Is(err, pirn.ErrNotWaiting) {
+			t.Errorf("a key after hand back: %v", err)
+		}
+	})
+	a.Wheels.CheckNote = func(note string) error {
+		if strings.Contains(note, "hunter2") {
+			return errors.New("that looks like a password")
+		}
+		return nil
+	}
+	res, err := a.Run(context.Background(), signUp)
+	if err != nil || res.Ended != pirn.EndedFinished || len(res.HandOvers) != 1 {
+		t.Fatalf("%v %s: %s", err, res.Ended, did(res))
+	}
+	const word = "signed in; use the <b>second</b> address, not " + pirn.TypedPlaceholder
+	if h := res.HandOvers[0]; h.Note != word || h.Ended != pirn.HandOverBack {
+		t.Errorf("recorded %+v", h)
+	}
+	told := res.Calls[1].Output
+	if i, j := strings.Index(told, "The person left you a word"), strings.LastIndex(told, "</page>"); i < j || !strings.Contains(told, "not the page's") ||
+		!strings.Contains(told, "signed in; use the &lt;b>second&lt;/b> address, not "+pirn.TypedPlaceholder) {
+		t.Errorf("Claude was told: %s", told)
+	}
+	out, _ := json.Marshal(res)
+	sent, _ := json.Marshal(api.reqs)
+	for where, text := range map[string]string{"the record": string(out), "Claude's requests": string(sent)} {
+		if strings.Contains(text, "s3cr3t") || strings.Contains(text, "hunter2") {
+			t.Errorf("what was typed, or a refused word, is in %s", where)
+		}
+	}
+	if !strings.Contains(string(sent), "The person left you a word") || !strings.Contains(string(sent), "they may leave you a word") {
+		t.Error("Claude wasn't sent the word, or told one may come")
+	}
+	// A record keeps a word only on a hand-over that was handed back.
+	var rec map[string]any
+	json.Unmarshal(out, &rec)
+	if _, ok := pirn.ParseAct(string(out)); !ok {
+		t.Fatalf("not a strict act output: %s", out)
+	}
+	rec["handOvers"] = []map[string]any{{"by": "claude", "reason": "x", "call": 1, "ended": pirn.HandOverNoOne, "note": "a word"}}
+	if _, ok := pirn.ParseAct(string(must(json.Marshal(rec)))); ok {
+		t.Error("a word on a hand-over no one came to was read")
+	}
+
+	// With no check from the worker, no word is taken; a plain hand back is.
+	api = newActAPI(t, actTurn("tool_use", navigate), actTurn("tool_use", askPerson), finished)
+	a, _ = newAct(t, api)
+	driver(t, &a, func(w *pirn.Wheel) {
+		if err := w.HandBackWith("signed in"); !errors.Is(err, pirn.ErrNote) {
+			t.Errorf("a word where no one checks it: %v", err)
+		}
+		if err := w.HandBackWith("   "); err != nil {
+			t.Errorf("a hand back with no word: %v", err)
+		}
+	})
+	if res, err = a.Run(context.Background(), signUp); err != nil || res.Ended != pirn.EndedFinished || len(res.HandOvers) != 1 || res.HandOvers[0].Note != "" {
+		t.Fatalf("%v %s %+v", err, res.Ended, res.HandOvers)
 	}
 }
