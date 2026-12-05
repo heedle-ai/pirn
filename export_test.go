@@ -26,3 +26,6 @@ var ReadsOnly = readsOnly
 
 // HandedBack is handedBack, for tests.
 var HandedBack = handedBack
+
+// PageRule is pageRule, for tests.
+var PageRule = pageRule
