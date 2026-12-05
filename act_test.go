@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -71,6 +72,12 @@ func fakeBrowser() *mcp.Server {
 		name := name
 		mcp.AddTool(s, &mcp.Tool{Name: name, Description: "The real " + name + "."}, func(_ context.Context, _ *mcp.CallToolRequest, in map[string]any) (*mcp.CallToolResult, any, error) {
 			log(name, in)
+			// With $FAKE_SLOW_CLICK, a click takes that many milliseconds,
+			// and says when it is done (roadmap 12.3).
+			if ms, _ := strconv.Atoi(os.Getenv("FAKE_SLOW_CLICK")); ms > 0 && name == "browser_click" {
+				time.Sleep(time.Duration(ms) * time.Millisecond)
+				log("click-done", nil)
+			}
 			switch name {
 			case "browser_navigate":
 				page, _ = in["url"].(string)
@@ -1042,8 +1049,10 @@ func TestInv_ActSendsWithoutAskingOnlyWhenTold(t *testing.T) {
 // may wait on, ends before reed stops its browser, so a person who
 // confirms late still finds it open. (Review 41.)
 func TestInv_ActStepsEndBeforeTheirBrowser(t *testing.T) {
-	// Every send it may wait on, and every hand-over (review 52).
-	if step := pirn.ActBudget + (pirn.MaxConfirmations+pirn.MaxHandOvers)*pirn.ConfirmTimeout; pirn.ActOptions.Timeout <= step {
+	// Every send it may wait on, every hand-over it may ask for (review
+	// 52), and every time the person may take the wheel themselves
+	// (roadmap 12.3).
+	if step := pirn.ActBudget + (pirn.MaxConfirmations+pirn.MaxHandOvers+pirn.MaxTakes)*pirn.ConfirmTimeout; pirn.ActOptions.Timeout <= step {
 		t.Errorf("an act step may last %v, but may wait %v", pirn.ActOptions.Timeout, step)
 	}
 	if pirn.ActOptions.Timeout >= reed.SessionTimeout {
