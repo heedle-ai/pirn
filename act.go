@@ -406,6 +406,8 @@ func (a Act) Run(ctx context.Context, q ActQuestion) (ActResult, error) {
 	// whose element couldn't be named by role and name ends it.
 	scriptable := true
 
+	// quiet is the page a person last handed back (its outline's SHA-256).
+	quiet := ""
 	// handOver hands the browser to a person and takes it back, whoever
 	// asked (roadmaps 9.10 and 12.3): opened says whether they had it. A
 	// yes waiting for its click is cancelled first, so no pause falls
@@ -417,7 +419,7 @@ func (a Act) Run(ctx context.Context, q ActQuestion) (ActResult, error) {
 		armed = nil
 		call := ActCall{Tool: h.call(), Input: input, Replayed: replayed}
 		o, typed, sent := a.takeWheel(ctx, bud, cs, red.text, &h, &handovers, tk, q, &res, &frame, beat, len(secrets))
-		if h.By == ByPerson && h.Ended == "" {
+		if h.By != ByClaude && h.Ended == "" {
 			armed = wasArmed // no page to drive yet: nothing happened
 			return o, h
 		}
@@ -431,7 +433,9 @@ func (a Act) Run(ctx context.Context, q ActQuestion) (ActResult, error) {
 			}
 		}
 		if h.Ended != "" {
-			o = h.told(a.confirmWithin(), func() string { return red.text(pageSnapshot(lctx, cs)) }, sent)
+			snap := pageSnapshot(lctx, cs)
+			quiet = sha(outlineOf(snap)) // the page they left: no rule stops the step on it again until it changes
+			o = h.told(a.confirmWithin(), func() string { return red.text(snap) }, sent)
 			if wasArmed != nil {
 				o += "\n" + yesCancelled
 			}
@@ -468,6 +472,23 @@ func (a Act) Run(ctx context.Context, q ActQuestion) (ActResult, error) {
 		return true
 	}
 
+	// ruled is the step stopping for a person because a rule says so,
+	// without a turn of Claude (roadmap 12.3, rules.go): only where a
+	// person can take the wheel, and while the step may still ask for one.
+	// A rule never does anything else.
+	ruled := func(rule string, replayed bool, note *string) bool {
+		if rule == "" || a.Wheels == nil || handovers >= MaxHandOvers || lctx.Err() != nil {
+			return false
+		}
+		j, _ := json.Marshal(map[string]string{"by": ByRule, "rule": rule})
+		o, h := handOver(HandOver{By: ByRule, Rule: rule, Reason: RuleReasons[rule]}, string(j), replayed)
+		if h.Ended == "" {
+			return false
+		}
+		*note, stale = o, res.Turns
+		return true
+	}
+
 	// do runs one action, whoever chose it: Claude, or a replay of an
 	// earlier run's script (roadmap 9.9), through the same checks (the
 	// allowlist, the password check, the hold and every confirmation) and
@@ -478,6 +499,7 @@ func (a Act) Run(ctx context.Context, q ActQuestion) (ActResult, error) {
 		before := len(rec.Tools)
 		isErr, outcome = true, confirmAgain
 		redact := false
+		rule := "" // the rule that stops the step for a person here, if one does
 		var step ScriptStep
 		stepOK := false
 		switch {
@@ -538,6 +560,9 @@ func (a Act) Run(ctx context.Context, q ActQuestion) (ActResult, error) {
 			}
 			if typesInto(b) && password(lctx, cs, b) {
 				out, redact = notPassword, true
+				if !movesFocus(b) && a.Wheels != nil && !unchanged(lctx, cs, quiet) {
+					rule = RulePassword // a password field to fill in: a person's to do
+				}
 				break
 			}
 			name := strings.TrimPrefix(b.Name, actConnector+"__")
@@ -609,10 +634,21 @@ func (a Act) Run(ctx context.Context, q ActQuestion) (ActResult, error) {
 				}
 			}
 			res.Calls = append(res.Calls, call)
+			if a.Wheels != nil && handovers < MaxHandOvers {
+				rule = stopRule(lctx, cs, quiet) // the page it left: a one-time code, or only a check that you're human
+			}
 		}
 		beat()
 		if out == "" {
 			out = "(no output)"
+		}
+		// A rule stops the step for a person at once, and Claude is told
+		// with the action's own answer (roadmap 12.3).
+		if note := ""; ruled(rule, replayed, &note) {
+			out += "\n\n" + note
+			if outcome = personCame; rule == RulePassword {
+				outcome = personTook // the action wasn't run
+			}
 		}
 		return red.text(out), isErr, outcome
 	}
@@ -797,9 +833,11 @@ const (
 	confirmAgain = iota // not asked: Claude may ask again
 	confirmYes          // the person said send
 	confirmEnd          // nothing is sent, and the step ends
-	// personTook: the person took the wheel before the action, which
-	// wasn't run (roadmap 12.3).
+	// personTook: a person had the wheel before the action, which wasn't
+	// run; personCame: after it, when a rule stopped the step on the page
+	// it left (roadmap 12.3).
 	personTook
+	personCame
 )
 
 // runHold runs one of reed's hold scripts (reed.ReleaseJS, reed.CloseJS)

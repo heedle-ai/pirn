@@ -48,19 +48,21 @@ const (
 
 // ActAskPersonRule is added to every act step's system prompt.
 const ActAskPersonRule = `
-- If you meet a sign-in, a code, a CAPTCHA, a check that you're human, or a choice the task and inputs don't make for you, call ask_person with the reason, in one sentence: the person takes over this browser and hands it back. Never try to get around a CAPTCHA or bot check yourself. After they hand back, read the page again before acting; you won't see what they typed. The person may also take the wheel themselves at any moment: an action of yours then comes back not run, with a note that a person acted; read the page again and carry on from where they left it.`
+- If you meet a sign-in, a code, a CAPTCHA, a check that you're human, or a choice the task and inputs don't make for you, call ask_person with the reason, in one sentence: the person takes over this browser and hands it back. Never try to get around a CAPTCHA or bot check yourself. After they hand back, read the page again before acting; you won't see what they typed. The person may also take the wheel themselves at any moment: an action of yours then comes back not run, with a note that a person acted; read the page again and carry on from where they left it. The step also stops for the person by itself when a page asks for a password or a one-time code, or is only a check that you're human: the action's result then says so, and that a person acted.`
 
 // ActWheel is a step waiting for a person to take the wheel: its ID
 // (random), its node, Claude's reason, and the page. By says who asked for
 // it (roadmap 12.3): ByClaude, or nothing in a beat from before 12.3, is
 // Claude; ByPerson is the person themselves, and Reason is then
-// TakenReason.
+// TakenReason; ByRule is a rule, Rule says which, and Reason is its
+// RuleReasons.
 type ActWheel struct {
 	ID     string `json:"id"`
 	Node   string `json:"node,omitempty"`
 	Reason string `json:"reason"`
 	URL    string `json:"url"`
 	By     string `json:"by,omitempty"`
+	Rule   string `json:"rule,omitempty"`
 }
 
 // ErrNotWaiting: no step is waiting for a person with that ID here.
@@ -277,7 +279,7 @@ func (a Act) takeWheel(ctx context.Context, bud *budget, cs *mcp.ClientSession, 
 	rand.Read(id[:])
 	// The page's URL is hidden as the record's are: it is heartbeated, and
 	// may carry what the person typed the time before (review 52).
-	w := &Wheel{ActWheel: ActWheel{ID: hex.EncodeToString(id[:]), Node: q.Node, Reason: h.Reason, URL: hide(currentURL(ctx, cs)), By: h.By},
+	w := &Wheel{ActWheel: ActWheel{ID: hex.EncodeToString(id[:]), Node: q.Node, Reason: h.Reason, URL: hide(currentURL(ctx, cs)), By: h.By, Rule: h.Rule},
 		ctx: ctx, cs: cs, details: details, hide: hide, done: make(chan struct{})}
 	if !t.open(&w.ActWheel) {
 		return fmt.Sprintf("Not taken: a person may take this step's wheel at most %d times.", MaxTakes), nil, nil
