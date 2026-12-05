@@ -27,7 +27,8 @@ import (
 const (
 	// Replay is the option that turns replay off for a step:
 	// :replay "off" forces Claude (and :replay "on", the default, is
-	// accepted too).
+	// accepted too). :replay "tolerant" lets a replay act on a page that
+	// changed somewhere else (heal.go, roadmap 12.2).
 	Replay = ":replay"
 	// MaxOutline bounds the page outline a script step keeps as text; it
 	// is matched by its SHA-256, which covers the whole outline.
@@ -46,6 +47,12 @@ type ScriptStep struct {
 	Outline    string    `json:"outline"`
 	OutlineSHA string    `json:"outlineSha256"`
 	Replayed   bool      `json:"replayed,omitempty"` // done by a replay, not by Claude
+	// Regions and Places are kept by a step whose program says
+	// :replay "tolerant" (roadmap 12.2): the form or region each target
+	// sat in, and where in it (heal.go). A step without them replays only
+	// on exactly the recorded page.
+	Regions []Region `json:"regions,omitempty"`
+	Places  []Place  `json:"places,omitempty"`
 }
 
 // Locator is an element as Playwright finds it by role and name
@@ -78,6 +85,9 @@ type ActReplay struct {
 	HandedOver bool   `json:"handedOver,omitempty"`
 	At         int    `json:"at,omitempty"`
 	Why        string `json:"why,omitempty"`
+	// Tolerated are the actions a tolerant replay did although the page
+	// differed from the recorded one, in order (roadmap 12.2, heal.go).
+	Tolerated []Tolerated `json:"tolerated,omitempty"`
 }
 
 // ActScript is an earlier run's record of this step, as Act.Script finds
@@ -275,7 +285,8 @@ func usable(prev ActResult, q ActQuestion) string {
 }
 
 // firstDifference says where page differs from want: the first line that
-// isn't the same.
+// isn't the same. It is what difference (heal.go) says when the two are
+// too big for an edit script.
 func firstDifference(want, page string) string {
 	w, p := strings.Split(want, "\n"), strings.Split(page, "\n")
 	for i := 0; i < len(w) || i < len(p); i++ {
@@ -371,6 +382,7 @@ func (a Act) replay(ctx, lctx context.Context, cs *mcp.ClientSession, q ActQuest
 		rp.HandedOver, rp.At, rp.Why = true, 1, why
 		return "", false
 	}
+	tol := newTolerance(q, prev.Result.Script, rp, red) // :replay "tolerant" (heal.go, roadmap 12.2)
 	var did []string
 	stop := func(i int, why, snap string) (string, bool) {
 		rp.HandedOver, rp.At, rp.Why = true, i+1, clip(why, 1024)
@@ -384,6 +396,7 @@ func (a Act) replay(ctx, lctx context.Context, cs *mcp.ClientSession, q ActQuest
 				fmt.Fprintf(&b, "%d. %s\n", n+1, pageText(d))
 			}
 		}
+		b.WriteString(pageText(tol.note()))
 		if snap != "" {
 			fmt.Fprintf(&b, "The page now:\n<page>\n%s\n</page>\n", pageText(red.text(snap)))
 		}
@@ -411,10 +424,17 @@ func (a Act) replay(ctx, lctx context.Context, cs *mcp.ClientSession, q ActQuest
 			return stop(i, "the page asks for a card, and a replay never pays", snap)
 		}
 		outline := red.text(outlineOf(snap))
+		// A tolerant replay may let the action run on a page that changed
+		// somewhere else: then st is the step as it fits this page.
+		st, why := tol.step(lctx, cs, i, st, snap, outline)
+		if why != "" {
+			return stop(i, why, snap)
+		}
 		if sha(outline) != st.OutlineSHA {
 			// Where it differs: the element the action is on, if that is
-			// what's gone (a renamed field), else the first line.
-			why := firstDifference(st.Outline, outline)
+			// what's gone (a renamed field), else the first lines of the
+			// shortest edit script (roadmap 12.2).
+			why := difference(st.Outline, outline)
 			if _, err := st.block(snap, i, red); err != nil {
 				why = err.Error() + " (" + why + ")"
 			}
@@ -436,10 +456,11 @@ func (a Act) replay(ctx, lctx context.Context, cs *mcp.ClientSession, q ActQuest
 			return stop(i, "the browser answered: "+clip(out, 300), "")
 		}
 		rp.Replayed++
+		tol.ran()
 		did = append(did, red.text(st.String()))
 	}
 	res.Ended = EndedFinished
-	res.Text = clip(fmt.Sprintf("Replayed, without Claude, the %d actions run %s recorded.\n\n%s", rp.Steps, prev.Run, prev.Result.Text), RecordedOutput)
+	res.Text = clip(fmt.Sprintf("Replayed, without Claude, the %d actions run %s recorded.%s\n\n%s", rp.Steps, prev.Run, tol.told(), prev.Result.Text), RecordedOutput)
 	return "", true
 }
 
@@ -459,8 +480,9 @@ var scripted = func() map[string]bool {
 
 // validScript says whether every step of a script is one a replay can
 // read: a tool it may name, an input that is a JSON object whose every
-// "@n" target names one of its locators, each with a role, and the
-// outline's SHA-256.
+// "@n" target names one of its locators, each with a role, the outline's
+// SHA-256, and, if it keeps where its targets sat, a place for each in a
+// region it keeps (validNear).
 func validScript(script []ScriptStep) bool {
 	for _, st := range script {
 		var in map[string]any
@@ -487,7 +509,7 @@ func validScript(script []ScriptStep) bool {
 				}
 			}
 		}
-		if !named {
+		if !named || !validNear(st) {
 			return false
 		}
 	}

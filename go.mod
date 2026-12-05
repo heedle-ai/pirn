@@ -8,6 +8,7 @@ replace (
 	github.com/heedle-ai/draft => ../draft
 	github.com/heedle-ai/reed => ../reed
 	github.com/heedle-ai/shuttle => ../shuttle
+	github.com/heedle-ai/sley => ../sley
 	github.com/heedle-ai/weft => ../weft
 )
 
@@ -17,6 +18,7 @@ require (
 	github.com/heedle-ai/draft v0.0.0
 	github.com/heedle-ai/reed v0.0.0
 	github.com/heedle-ai/shuttle v0.0.0
+	github.com/heedle-ai/sley v0.0.0
 	github.com/heedle-ai/weft v0.0.0
 	github.com/modelcontextprotocol/go-sdk v1.5.0
 	go.temporal.io/sdk v1.41.1

@@ -136,7 +136,7 @@ func TestInv_ReplayMakesNoClaudeCalls(t *testing.T) {
 	}
 	res = roundTrip(t, res)
 	if res.Ended != pirn.EndedFinished || res.Turns != 0 || res.InputTokens != 0 || res.OutputTokens != 0 || asked != 1 || looked != 1 ||
-		res.Replay == nil || *res.Replay != (pirn.ActReplay{From: "r1", Record: strings.Repeat("c", 40), Steps: 4, Replayed: 4}) || !strings.Contains(res.Text, "without Claude") {
+		res.Replay == nil || !reflect.DeepEqual(*res.Replay, pirn.ActReplay{From: "r1", Record: strings.Repeat("c", 40), Steps: 4, Replayed: 4}) || !strings.Contains(res.Text, "without Claude") {
 		t.Fatalf("result: %+v %+v", res, res.Replay)
 	}
 	for _, c := range res.Calls {
@@ -327,8 +327,21 @@ func TestInv_ScriptsAreStrict(t *testing.T) {
 // page, replay is a fixed point of recording. For random act steps
 // (fills, clicks, key presses, pages opened, sends asked about), a second
 // run replaying the first's script does exactly its actions, asks Claude
-// nothing, and records the same script: script(replay(s)) = s.
+// nothing, and records the same script: script(replay(s)) = s. It holds
+// for an exact replay, the default, and for a tolerant one (roadmap 12.2),
+// whose steps also keep the form each element sat in.
 func TestLaw_ReplayReproducesItsScript(t *testing.T) {
+	t.Run("exact", func(t *testing.T) { replayReproducesItsScript(t, signUp, 12, false) })
+	t.Run("tolerant", func(t *testing.T) {
+		servePage(t, volunteer)
+		replayReproducesItsScript(t, tolerantSignUp, 7, true)
+	})
+}
+
+// replayReproducesItsScript is the law for q's kind of replay, on n random
+// act steps; keeps says whether its steps on an element must keep where
+// the element sat.
+func replayReproducesItsScript(t *testing.T, q pirn.ActQuestion, n int, keeps bool) {
 	r := rand.New(rand.NewSource(9))
 	moves := []string{
 		navigate,
@@ -340,13 +353,21 @@ func TestLaw_ReplayReproducesItsScript(t *testing.T) {
 		next,
 	}
 	used := map[int]bool{} // every kind of move, and a send (-1), is covered (review 51 round 2)
+	kept := 0              // steps that keep where their element sat: some, for a tolerant replay; none, for an exact one
 	defer func() {
 		if len(used) != len(moves)+1 {
 			t.Errorf("the programs cover %d of the %d kinds of move", len(used), len(moves)+1)
 		}
+		if (kept > 0) != keeps {
+			t.Errorf("%d steps keep where their element sat", kept)
+		}
 	}()
-	for i := 0; i < 12; i++ {
+	for i := 0; i < n; i++ {
 		var turns []string
+		if keeps {
+			// The fake browser shows the form once a page is opened.
+			turns = append(turns, actTurn("tool_use", navigate))
+		}
 		for n := 1 + r.Intn(6); n > 0; n-- {
 			if r.Intn(4) == 0 {
 				used[-1] = true
@@ -361,14 +382,22 @@ func TestLaw_ReplayReproducesItsScript(t *testing.T) {
 		yes := func(context.Context, pirn.ActPending) (bool, error) { return true, nil }
 		a, _ := newAct(t, newActAPI(t, turns...))
 		a.Confirm = yes
-		first, err := a.Run(context.Background(), signUp)
+		first, err := a.Run(context.Background(), q)
 		if err != nil {
 			t.Fatal(err)
 		}
 		first = roundTrip(t, first)
+		for _, st := range first.Script {
+			if len(st.Places) > 0 {
+				kept++
+			}
+			if keeps && (len(st.Places) > 0) != (len(st.Targets) > 0) {
+				t.Fatalf("program %d: %s keeps %d places for %d elements", i, st.Tool, len(st.Places), len(st.Targets))
+			}
+		}
 		a, b := newAct(t, noClaude(t))
 		a.Confirm, a.Script = yes, from(first, nil)
-		second, err := a.Run(context.Background(), signUp)
+		second, err := a.Run(context.Background(), q)
 		if err != nil {
 			t.Fatal(err)
 		}

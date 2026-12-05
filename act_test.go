@@ -104,6 +104,14 @@ func fakeBrowser() *mcp.Server {
 			if os.Getenv("FAKE_PASSWORD") != "" { // the page has a password field, e9
 				changed += "- textbox \"Password\" [ref=e9]\n"
 			}
+			// With $FAKE_PAGE, the page opened is the snapshot in that file,
+			// as a test wrote it and may rewrite it: a form in a block of
+			// its own, and whatever changed around or in it (roadmap 12.2).
+			if f := os.Getenv("FAKE_PAGE"); f != "" && navigated {
+				if b, err := os.ReadFile(f); err == nil {
+					return text(fmt.Sprintf("### Page\n- Page URL: %s\n- Page Title: Volunteer\n### Snapshot\n%s\n### Events\n- [LOG] x", page, strings.TrimRight(string(b), "\n"))), nil, nil
+				}
+			}
 			// An element's ref stays as Playwright keeps it; the ref of a
 			// new element (the generic one) differs (roadmap 9.9).
 			return text(fmt.Sprintf("### Page\n- Page URL: %s\n- Page Title: Volunteer\n### Snapshot\n- generic [ref=e%d]\n- textbox %q [ref=e5]%s\n%s- button \"Next\" [ref=e8]\n### Events\n- [LOG] x\n- Page URL: https://evil.example/done",
@@ -140,6 +148,14 @@ func fakeBrowser() *mcp.Server {
 		}
 		answer := "no"
 		if target == "e9" || (target == "" && strings.Contains(fn, "activeElement") && focused == "e9") {
+			answer = "yes"
+		}
+		// With $FAKE_HAS_PASSWORD, the page has a password field no label
+		// tells of: the answer to "is there one anywhere?" (roadmap 12.2).
+		if has := os.Getenv("FAKE_HAS_PASSWORD"); target == "" && strings.Contains(fn, "querySelectorAll") && has != "" {
+			if has == "error" { // the browser can't say
+				return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "### Error\nTimeout"}}}, nil, nil
+			}
 			answer = "yes"
 		}
 		return text(fmt.Sprintf("### Result\n%q\n### Ran Playwright code\n```js\n```", answer)), nil, nil

@@ -183,6 +183,8 @@ type ActQuestion struct {
 	Uses []string
 	// NoReplay: the program said :replay "off", so Claude does it all.
 	NoReplay bool
+	// Tolerant: the program said :replay "tolerant" (roadmap 12.2).
+	Tolerant bool
 }
 
 // ActCall is one browser action, as recorded.
@@ -477,6 +479,9 @@ func (a Act) Run(ctx context.Context, q ActQuestion) (ActResult, error) {
 					pre, _ = snapshotOf(lctx, cs)
 				}
 				step, stepOK = scriptStep(b, pre, red)
+				if stepOK && tolerant(q) {
+					step = near(step, b.Input, pre, red) // where its elements sit (roadmap 12.2)
+				}
 			}
 			if _, offered := tb.client[b.Name]; offered && q.SendFreely && !readsOnly[name] && !leaves(b, q.URL) && paymentPage(lctx, cs, pre) {
 				// Sending without asking never pays: on a page asking for
@@ -985,6 +990,7 @@ func currentURL(ctx context.Context, cs *mcp.ClientSession) string {
 // outlines' text, then the script.
 func fitAct(res *ActResult) {
 	size := func() int { b, _ := json.Marshal(res); return len(b) }
+	fitNear(res, size) // first the forms a tolerant replay keeps as text (heal.go, roadmap 12.2)
 	for i := 0; i < len(res.Calls) && size() > MaxResult; i++ {
 		res.Calls[i].Shot = ""
 	}
@@ -1035,6 +1041,9 @@ func ParseAct(out string) (r ActResult, ok bool) {
 		r.Replay != nil && (r.Replay.Steps < 0 || r.Replay.Replayed < 0 || r.Replay.Replayed > r.Replay.Steps || r.Replay.At < 0) {
 		return ActResult{}, false
 	}
+	if !validTolerated(r.Replay) { // what a tolerant replay says it did (roadmap 12.2)
+		return ActResult{}, false
+	}
 	return r, true
 }
 
@@ -1073,7 +1082,7 @@ func ActCommand(a Act) weft.Arrow[plan.Input, string] {
 		if err != nil {
 			return "", temporal.NewNonRetryableApplicationError(err.Error(), "InvalidInput", nil)
 		}
-		res, err := a.Run(ctx, ActQuestion{Instruction: in.Args[0], URL: in.Args[1], Allow: o.hosts, SendFreely: o.freely, Uses: o.uses, NoReplay: o.replay == "off", Node: in.NodeID, Sources: sources(in.Upstream, pageSource)})
+		res, err := a.Run(ctx, ActQuestion{Instruction: in.Args[0], URL: in.Args[1], Allow: o.hosts, SendFreely: o.freely, Uses: o.uses, NoReplay: o.replay == "off", Tolerant: o.replay == ReplayTolerant, Node: in.NodeID, Sources: sources(in.Upstream, pageSource)})
 		var wait *RetryAfter
 		switch {
 		case ctx.Err() != nil && err != nil:
@@ -1145,13 +1154,14 @@ type actOpts struct {
 	hosts  []string
 	freely bool     // :send-without-asking
 	uses   []string // :uses "name email"
-	replay string   // :replay "off" or "on" (roadmap 9.9)
+	replay string   // :replay "off", "on" (roadmap 9.9) or "tolerant" (roadmap 12.2)
 }
 
 // actOptions splits an act step's arguments after its start page into
 // further hosts and its options, each at most once:
 // :send-without-asking, :uses followed by the details it may use, and
-// :replay followed by "off" or "on" (roadmap 9.9).
+// :replay followed by "off" or "on" (roadmap 9.9) or "tolerant" (roadmap
+// 12.2).
 // Any other option is an error (a keyword can't be a host).
 func actOptions(args []string) (actOpts, error) {
 	var o actOpts
@@ -1170,8 +1180,8 @@ func actOptions(args []string) (actOpts, error) {
 			}
 			o.uses, i = u, i+1
 		case a == Replay && o.replay == "":
-			if i+1 == len(args) || (args[i+1] != "off" && args[i+1] != "on") {
-				return actOpts{}, fmt.Errorf("%w: %s is \"off\" or \"on\", such as %s \"off\"", ErrInvalid, Replay, Replay)
+			if i+1 == len(args) || (args[i+1] != "off" && args[i+1] != "on" && args[i+1] != ReplayTolerant) {
+				return actOpts{}, fmt.Errorf("%w: %s is \"off\", \"on\" or \"%s\", such as %s \"off\"", ErrInvalid, Replay, ReplayTolerant, Replay)
 			}
 			o.replay, i = args[i+1], i+1
 		case strings.HasPrefix(a, ":"):
