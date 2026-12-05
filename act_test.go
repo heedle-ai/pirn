@@ -170,6 +170,10 @@ func fakeBrowser() *mcp.Server {
 		if name == "" && (strings.Contains(code, "page.mouse.click(") || strings.Contains(code, "page.keyboard.")) {
 			name = "input" // a person's click or key (roadmap 9.10); what they typed isn't logged
 		}
+		if name == "" && strings.Contains(code, "page.mouse.wheel(") {
+			log("browser_run_code_unsafe", map[string]any{"code": "scroll"}) // a person's mouse wheel (roadmap 12.3)
+			return text("### Result\n\"scrolled\"\n"), nil, nil
+		}
 		log("browser_run_code_unsafe", map[string]any{"code": name})
 		switch code {
 		case reed.CodeFieldJS:
@@ -206,7 +210,9 @@ func fakeBrowser() *mcp.Server {
 			// the caret, which the arrows, Home and End move; Tab and Enter
 			// move on to an empty field.
 			var key string
-			if m := regexp.MustCompile(`keyboard\.(?:type|press)\(("(?:[^"\\]|\\.)*")\)`).FindStringSubmatch(code); m != nil {
+			// What a person pastes goes in at the caret like a key, all at
+			// once (roadmap 12.3).
+			if m := regexp.MustCompile(`keyboard\.(?:type|press|insertText)\(("(?:[^"\\]|\\.)*")\)`).FindStringSubmatch(code); m != nil {
 				json.Unmarshal([]byte(m[1]), &key)
 			}
 			before := string(field)
