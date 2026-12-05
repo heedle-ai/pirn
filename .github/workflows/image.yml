@@ -54,6 +54,10 @@ jobs:
         with:
           repository: heedle-ai/bobbin
           path: bobbin
+      - uses: actions/checkout@v4      # the matching kernel replay builds on (roadmap 12.2)
+        with:
+          repository: heedle-ai/sley
+          path: sley
       - uses: actions/setup-go@v5
         with:
           go-version-file: pirn/go.mod
