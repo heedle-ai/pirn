@@ -275,7 +275,8 @@ func usable(prev ActResult, q ActQuestion) string {
 }
 
 // firstDifference says where page differs from want: the first line that
-// isn't the same.
+// isn't the same. It is what difference (heal.go) says when the two are
+// too big for an edit script.
 func firstDifference(want, page string) string {
 	w, p := strings.Split(want, "\n"), strings.Split(page, "\n")
 	for i := 0; i < len(w) || i < len(p); i++ {
@@ -413,8 +414,9 @@ func (a Act) replay(ctx, lctx context.Context, cs *mcp.ClientSession, q ActQuest
 		outline := red.text(outlineOf(snap))
 		if sha(outline) != st.OutlineSHA {
 			// Where it differs: the element the action is on, if that is
-			// what's gone (a renamed field), else the first line.
-			why := firstDifference(st.Outline, outline)
+			// what's gone (a renamed field), else the first lines of the
+			// shortest edit script (roadmap 12.2).
+			why := difference(st.Outline, outline)
 			if _, err := st.block(snap, i, red); err != nil {
 				why = err.Error() + " (" + why + ")"
 			}

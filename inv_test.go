@@ -24,9 +24,11 @@ import (
 // starts an act step's Playwright MCP in reed's container (os/exec) and
 // speaks MCP to it with the same SDK (net/url reads its blocked requests;
 // roadmap 9.5); connector.go,
-// which reads tokens from the worker's environment; and vault.go, which
+// which reads tokens from the worker's environment; vault.go, which
 // alone runs the keychain's own command (security or secret-tool) and
-// stty, to type a secret unseen.
+// stty, to type a secret unseen; and heal.go, which alone uses sley,
+// heedle-ai's matching kernel (standard library only), to compare a page
+// with the one a script recorded (roadmap 12.2).
 func TestInv_OnlyTheSDKTalksToClaude(t *testing.T) {
 	allowed := map[string]bool{
 		"context": true, "encoding/json": true, "errors": true, "fmt": true,
@@ -62,6 +64,7 @@ func TestInv_OnlyTheSDKTalksToClaude(t *testing.T) {
 				"replay.go":    {"github.com/modelcontextprotocol/go-sdk/mcp"},                                        // reading the page a replay checks (roadmap 9.9)
 				"wheel.go":     {"github.com/modelcontextprotocol/go-sdk/mcp", "crypto/rand", "sync", "unicode/utf8"}, // a person drives (roadmap 9.10)
 				"meter.go":     {"sync"},                                                                              // calls noted from concurrent requests (roadmap 10.4.1)
+				"heal.go":      {"github.com/heedle-ai/sley"},                                                         // where a page differs: heedle-ai's matching kernel, standard library only (roadmap 12.2)
 			}
 			if !allowed[p] && !slices.Contains(except[f], p) {
 				bad = append(bad, f+": "+p)

@@ -4,7 +4,7 @@ pirn builds against sibling checkouts of the other heedle-ai repos, all public:
 
 ```bash
 mkdir -p ~/src/heedle-ai && cd ~/src/heedle-ai
-for r in weft draft shuttle bobbin reed pirn; do git clone https://github.com/heedle-ai/$r.git; done
+for r in weft draft shuttle bobbin reed sley pirn; do git clone https://github.com/heedle-ai/$r.git; done
 cd pirn
 go test -race ./...
 ```
