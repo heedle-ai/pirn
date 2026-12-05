@@ -452,6 +452,28 @@ func (a Act) replay(ctx, lctx context.Context, cs *mcp.ClientSession, q ActQuest
 			rp.At, rp.Why = i+1, "a send there wasn't confirmed, so nothing more was done"
 			res.Ended, res.Text = EndedCancelled, out
 			return "", true
+		case outcome == personTook, outcome == personCame:
+			// A person had the wheel here (roadmap 12.3): they took it before
+			// this action, or a rule stopped the step for them, before it or
+			// on the page it left. What they did is in no script, so Claude
+			// carries on, told what do says of it (data already).
+			if res.Ended == EndedByYou { // and they finished the step themselves: nothing more is done
+				rp.At, rp.Why = i+1, "the person had the wheel there, and finished the step themselves"
+				return "", true
+			}
+			at := i
+			if outcome == personCame {
+				rp.Replayed++
+				tol.ran() // it ran, on a page that differed if it did: the record says so (roadmap 12.2)
+				did = append(did, red.text(st.String()))
+				at++
+			}
+			if at == rp.Steps { // the whole script ran, and a rule stopped the step on the page it left
+				rp.HandedOver, rp.At, rp.Why = true, at, "a person had the wheel after the last action, and acted in this browser"
+				return fmt.Sprintf("Note: before asking you, this step replayed all %d actions an earlier run of the same program recorded.\n", rp.Steps) + pageText(tol.note()) + out + "\n", false
+			}
+			note, _ := stop(at, "a person had the wheel there, and acted in this browser", "")
+			return note + out + "\n", false
 		case isErr:
 			return stop(i, "the browser answered: "+clip(out, 300), "")
 		}

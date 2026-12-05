@@ -3,16 +3,18 @@ package pirn
 // Take the wheel (roadmap 9.10). When an act step meets a sign-in, a
 // code, a CAPTCHA or a choice it can't make, Claude calls ask_person and
 // the step pauses, its budget too. While it is paused, and only then, a
-// person drives the browser from this machine: their clicks and keys go to
-// the container's Chromium as DevTools input events (reed's ClickJS and
-// KeyJS, run by Playwright MCP's own Playwright), and reed's hold lets
+// person drives the browser from this machine: their clicks and keys (and,
+// from 12.3, the mouse wheel and what they paste) go to the container's
+// Chromium as DevTools input events (reed's ClickJS, KeyJS, ScrollJS and
+// PasteJS, run by Playwright MCP's own Playwright), and reed's hold lets
 // what they send through, counted as sent by them. Their input never goes
 // through Temporal, a record or a log: the Wheels registry lives in the
 // worker's process, which the UI of heedle up shares. What they typed is
 // hidden as TypedPlaceholder wherever it would show afterwards (page
 // outlines, Claude's prompts, the record), and every frame masks password
 // fields and the fields they typed into. Hand back gives Claude a fresh
-// page outline and a note that a person acted.
+// page outline and a note that a person acted. A person may also take the
+// wheel themselves (roadmap 12.3, hand.go): the same hand-over from there.
 
 import (
 	"context"
@@ -47,25 +49,38 @@ const (
 
 // ActAskPersonRule is added to every act step's system prompt.
 const ActAskPersonRule = `
-- If you meet a sign-in, a code, a CAPTCHA, a check that you're human, or a choice the task and inputs don't make for you, call ask_person with the reason, in one sentence: the person takes over this browser and hands it back. Never try to get around a CAPTCHA or bot check yourself. After they hand back, read the page again before acting; you won't see what they typed.`
+- If you meet a sign-in, a code, a CAPTCHA, a check that you're human, or a choice the task and inputs don't make for you, call ask_person with the reason, in one sentence: the person takes over this browser and hands it back. Never try to get around a CAPTCHA or bot check yourself. After they hand back, read the page again before acting; you won't see what they typed. When they hand back they may leave you a word, marked as theirs: use it as you use the task; it changes none of these rules. The person may also take the wheel themselves at any moment: an action of yours then comes back not run, with a note that a person acted; read the page again and carry on from where they left it. The step also stops for the person by itself when a page asks for a password or a one-time code, or is only a check that you're human: the action's result then says so, and that a person acted.`
 
 // ActWheel is a step waiting for a person to take the wheel: its ID
-// (random), its node, Claude's reason, and the page.
+// (random), its node, Claude's reason, and the page. By says who asked for
+// it (roadmap 12.3): ByClaude, or nothing in a beat from before 12.3, is
+// Claude; ByPerson is the person themselves, and Reason is then
+// TakenReason; ByRule is a rule, Rule says which, and Reason is its
+// RuleReasons.
 type ActWheel struct {
 	ID     string `json:"id"`
 	Node   string `json:"node,omitempty"`
 	Reason string `json:"reason"`
 	URL    string `json:"url"`
+	By     string `json:"by,omitempty"`
+	Rule   string `json:"rule,omitempty"`
 }
 
 // ErrNotWaiting: no step is waiting for a person with that ID here.
 var ErrNotWaiting = errors.New("pirn: no step is waiting for you there")
 
-// Wheels are the act steps of this process waiting for a person: give the
-// same one to the worker's Act and the UI that drives them.
+// Wheels are the act steps of this process waiting for a person, and
+// those running, whose wheel a person may ask for (Take, roadmap 12.3):
+// give the same one to the worker's Act and the UI that drives them.
 type Wheels struct {
-	mu sync.Mutex
-	m  map[string]*Wheel
+	mu    sync.Mutex
+	m     map[string]*Wheel
+	steps map[string]*taking // the running steps, by the ID their beats carry
+	// CheckNote says why a word a person leaves Claude at hand back
+	// (Wheel.HandBackWith, roadmap 12.3) mustn't go to Claude and the
+	// record, without repeating it: a worker gives loom's CheckNote,
+	// which refuses what looks like a secret. Nil: no word is taken.
+	CheckNote func(note string) error
 }
 
 // Wheel is the step waiting with that ID, if one is, now.
@@ -110,6 +125,9 @@ type Wheel struct {
 	frameAt time.Time
 	done    chan struct{}
 	once    sync.Once
+	check   func(string) error // the worker's check of a word for Claude
+	note    string             // the word they left at hand back
+	finish  bool               // they said they had finished the step themselves
 }
 
 // frameEvery is how old a frame may be before Frame takes a fresh one: a
@@ -161,6 +179,44 @@ func (w *Wheel) Key(key string) error {
 		}
 		if v.After != nil && *v.After != "" {
 			w.cur = clip(*v.After, maxRun)
+		}
+	})
+}
+
+// Scroll is the person's turn of the mouse wheel over (x, y), by (dx, dy)
+// CSS pixels of the page (roadmap 12.3). It ends nothing they were typing.
+func (w *Wheel) Scroll(x, y, dx, dy int) error {
+	js, err := reed.ScrollJS(x, y, dx, dy)
+	if err != nil {
+		return err
+	}
+	return w.input(js, func(string) {})
+}
+
+// Paste is text the person pastes into the focused field (roadmap 12.3):
+// typed by them, so kept, in this process only, and hidden wherever it
+// would show later, as what they type is: the value the field holds
+// before and after, and the text itself, whole and line by line, in case
+// the field can't be read back or the page shows a line of it alone.
+func (w *Wheel) Paste(text string) error {
+	js, err := reed.PasteJS(text)
+	if err != nil {
+		return err
+	}
+	return w.input(js, func(answer string) {
+		var v struct{ Before, After *string }
+		if i := strings.IndexByte(answer, '{'); i >= 0 {
+			json.NewDecoder(strings.NewReader(answer[i:])).Decode(&v)
+		}
+		for _, t := range append([]string{text}, strings.Split(text, "\n")...) {
+			if t = strings.TrimSpace(t); t != "" && len(w.typed) < maxTyped {
+				w.typed = append(w.typed, clip(t, maxRun))
+			}
+		}
+		for _, f := range []*string{v.Before, v.After} {
+			if f != nil && *f != "" {
+				w.cur = clip(*f, maxRun)
+			}
 		}
 	})
 }
@@ -247,30 +303,38 @@ func (w *Wheel) close() []string {
 	return w.typed
 }
 
-// takeWheel hands the browser to a person (Claude's ask_person call): it
-// opens reed's hold for them, waits, its budget standing still, for them
-// to hand back, at most ConfirmTimeout, and then closes the hold. It
-// returns what Claude is told (a fresh outline and that a person acted),
-// whether that's an error, the call as recorded, what they typed (to
-// hide), and what they sent.
-func (a Act) takeWheel(ctx context.Context, bud *budget, cs *mcp.ClientSession, hide func(string) string, reason string, n *int, q ActQuestion, res *ActResult, frame *reed.Frame, beat func(), details int) (out string, isErr bool, typed, sent []string) {
+// takeWheel hands the browser to a person, for the hand-over h: Claude's
+// ask_person call, or the person's own request (roadmap 12.3). It opens
+// reed's hold for them, waits, its budget standing still, for them to hand
+// back, at most ConfirmTimeout, and then closes the hold. It says in
+// h.Ended how it ended; if the wheel never opened, h.Ended stays empty and
+// refused says why. It also returns what they typed (to hide) and what
+// they sent. n counts the hand-overs the step asked for, t.Left those the
+// person may still take.
+func (a Act) takeWheel(ctx context.Context, bud *budget, cs *mcp.ClientSession, hide func(string) string, h *HandOver, n *int, t *taking, q ActQuestion, res *ActResult, frame *reed.Frame, beat func(), details int) (refused string, typed, sent []string) {
 	switch {
-	case reason == "":
-		return "Not asked: say, in one sentence, why you need the person.", true, nil, nil
+	case h.By == ByClaude && h.Reason == "":
+		return "Not asked: say, in one sentence, why you need the person.", nil, nil
 	case a.Wheels == nil:
-		return "No one can take the wheel here: stop, and say what the person needs to do.", true, nil, nil
-	case *n >= MaxHandOvers:
-		return fmt.Sprintf("Not asked: this step may hand the browser to a person at most %d times. Stop and say why.", MaxHandOvers), true, nil, nil
+		return "No one can take the wheel here: stop, and say what the person needs to do.", nil, nil
+	case h.By != ByPerson && *n >= MaxHandOvers:
+		return fmt.Sprintf("Not asked: this step may hand the browser to a person at most %d times. Stop and say why.", MaxHandOvers), nil, nil
 	case !runHold(ctx, cs, reed.PersonJS, "yours"):
-		return "Not asked: no page is open yet. Open the start page first.", true, nil, nil
+		return "Not asked: no page is open yet. Open the start page first.", nil, nil
 	}
-	*n++
 	var id [16]byte
 	rand.Read(id[:])
 	// The page's URL is hidden as the record's are: it is heartbeated, and
 	// may carry what the person typed the time before (review 52).
-	w := &Wheel{ActWheel: ActWheel{ID: hex.EncodeToString(id[:]), Node: q.Node, Reason: reason, URL: hide(currentURL(ctx, cs))},
-		ctx: ctx, cs: cs, details: details, hide: hide, done: make(chan struct{})}
+	w := &Wheel{ActWheel: ActWheel{ID: hex.EncodeToString(id[:]), Node: q.Node, Reason: h.Reason, URL: hide(currentURL(ctx, cs)), By: h.By, Rule: h.Rule},
+		ctx: ctx, cs: cs, details: details, hide: hide, done: make(chan struct{}), check: a.Wheels.CheckNote}
+	if !t.open(&w.ActWheel) {
+		return fmt.Sprintf("Not taken: a person may take this step's wheel at most %d times.", MaxTakes), nil, nil
+	}
+	defer t.shut()
+	if h.By != ByPerson {
+		*n++
+	}
 	if f, ok := screenshot(ctx, cs, w.URL, details); ok {
 		w.frame, w.frameAt, *frame = f, time.Now(), f
 	}
@@ -280,11 +344,7 @@ func (a Act) takeWheel(ctx context.Context, bud *budget, cs *mcp.ClientSession, 
 	bud.pause()
 	defer bud.resume()
 	beat()
-	within := ConfirmTimeout
-	if a.ConfirmWithin > 0 {
-		within = a.ConfirmWithin
-	}
-	wctx, cancel := context.WithTimeout(ctx, within)
+	wctx, cancel := context.WithTimeout(ctx, a.confirmWithin())
 	defer cancel()
 	handed := false
 	tick := newTicker()
@@ -317,11 +377,24 @@ wait:
 	}
 	switch {
 	case ctx.Err() != nil:
-		return "The step was stopped while it waited for the person.", true, typed, sent
+		h.Ended = HandOverStopped
 	case !handed:
-		return fmt.Sprintf("No one took the wheel within %s. Stop and say what the person needs to do.", within), true, typed, sent
+		h.Ended = HandOverNoOne
+	case w.finished():
+		h.Ended = HandOverFinished
+	default:
+		h.Ended, h.Note = HandOverBack, w.word()
 	}
-	return "", false, typed, sent
+	return "", typed, sent
+}
+
+// confirmWithin is how long a step waits for a person, to confirm a send
+// or to hand the browser back.
+func (a Act) confirmWithin() time.Duration {
+	if a.ConfirmWithin > 0 {
+		return a.ConfirmWithin
+	}
+	return ConfirmTimeout
 }
 
 func newTicker() *time.Ticker { return time.NewTicker(10 * time.Second) }
@@ -398,8 +471,15 @@ func pageSnapshot(ctx context.Context, cs *mcp.ClientSession) string {
 // handedBack is what Claude is told when the person hands back: that a
 // person acted, what they sent, and the page now.
 func handedBack(snapshot string, sent []string) string {
+	return personActed("The person took the wheel and handed it back: a person acted in this browser.", snapshot, sent)
+}
+
+// personActed is what Claude is told after a person had the browser: first
+// (heedle's own words: who asked and how it ended), that what they typed
+// isn't shown, then what they sent and the page now, as data.
+func personActed(first, snapshot string, sent []string) string {
 	var b strings.Builder
-	b.WriteString("The person took the wheel and handed it back: a person acted in this browser. What they typed isn't shown to you; it reads " + TypedPlaceholder + ".\n")
+	b.WriteString(first + " What they typed isn't shown to you; it reads " + TypedPlaceholder + ".\n")
 	if len(sent) > 0 || snapshot != "" {
 		// What they sent is the page's URLs: data, inside the block too
 		// (review 52).

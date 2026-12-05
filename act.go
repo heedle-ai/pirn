@@ -67,9 +67,11 @@ const (
 )
 
 // ActOptions are how act steps run: one attempt only, so a form is never
-// submitted twice; an attempt's timeout beyond ActBudget, so the budget
-// ends the step with its record; a heartbeat after every action.
-var ActOptions = plan.Options{Timeout: ActBudget + (MaxConfirmations+MaxHandOvers)*ConfirmTimeout + 5*time.Minute, Heartbeat: 3 * time.Minute, MaxAttempts: 1}
+// submitted twice; an attempt's timeout beyond ActBudget and every wait
+// for a person it may make (each send, each hand-over it asks for, each
+// time the person takes the wheel themselves), so the budget ends the step
+// with its record; a heartbeat after every action.
+var ActOptions = plan.Options{Timeout: ActBudget + (MaxConfirmations+MaxHandOvers+MaxTakes)*ConfirmTimeout + 5*time.Minute, Heartbeat: 3 * time.Minute, MaxAttempts: 1}
 
 // Ended says how an act step ended.
 const (
@@ -135,8 +137,9 @@ type Act struct {
 	// ConfirmWithin overrides ConfirmTimeout when set.
 	ConfirmWithin time.Duration
 	// Wheels, if set, lets a person take the wheel when Claude asks
-	// (ask_person, roadmap 9.10): the UI driving it must share it. Nil
-	// means no one can here.
+	// (ask_person, roadmap 9.10) or when they ask themselves (Wheels.Take,
+	// roadmap 12.3): the UI driving it must share it. Nil means no one
+	// can here.
 	Wheels *Wheels
 	// Script finds the script an earlier run of the same program kept for
 	// the step at node (roadmap 9.9): loom's Scripts, the last successful
@@ -166,6 +169,10 @@ type ActBeat struct {
 	// Wheel is the step waiting for a person to take the wheel, if it is
 	// (roadmap 9.10); the frames they see while driving are never beats.
 	Wheel *ActWheel `json:"wheel,omitempty"`
+	// Take is the ID a person asks for this step's wheel by (Wheels.Take,
+	// roadmap 12.3), in the process running it; empty if no one can there.
+	// The request itself never comes back this way.
+	Take string `json:"take,omitempty"`
 }
 
 // ActQuestion is one act step: the instruction, the start page and further
@@ -237,6 +244,11 @@ type ActResult struct {
 	// theirs, not the step's (roadmap 9.10).
 	Wheel     *ActWheel `json:"-"`
 	SentByYou []string  `json:"sentByYou,omitempty"`
+	// HandOvers are the times its browser was handed to a person: who
+	// asked for each and how it ended (roadmap 12.3; records before it
+	// have none). Take is ActBeat's; never in the output.
+	HandOvers []HandOver `json:"handOvers,omitempty"`
+	Take      string     `json:"-"`
 	// Script is what it did, for the next run of its program to replay
 	// (roadmap 9.9), and ScriptInputs the question it is good for
 	// (InputsSHA). Replay is what this step replayed, if it found a script.
@@ -382,6 +394,11 @@ func (a Act) Run(ctx context.Context, q ActQuestion) (ActResult, error) {
 	defer bud.stop()
 	lctx := bud.ctx
 	confirms, handovers := 0, 0
+	// A person may ask for the wheel themselves while the step runs
+	// (roadmap 12.3): tk is the step in the process's Wheels.
+	tk := a.Wheels.enter()
+	defer tk.leave()
+	res.Take = tk.ID()
 	// armed is the page a person confirmed a send on, its outline: only
 	// the next action may send, and only if it clicks or presses a key on
 	// that same page (review 41).
@@ -390,6 +407,95 @@ func (a Act) Run(ctx context.Context, q ActQuestion) (ActResult, error) {
 	// scriptable says whether every action so far is in the script: one
 	// whose element couldn't be named by role and name ends it.
 	scriptable := true
+
+	// quiet is the page a person last handed back (its outline's SHA-256).
+	quiet := ""
+	// handOver hands the browser to a person and takes it back, whoever
+	// asked (roadmaps 9.10 and 12.3): opened says whether they had it. A
+	// yes waiting for its click is cancelled first, so no pause falls
+	// between a confirmed send and its click. What a person did can't be
+	// replayed, so the step keeps no script. It returns what Claude is
+	// told and the hand-over as recorded.
+	handOver := func(h HandOver, input string, replayed bool) (string, HandOver) {
+		wasArmed := armed
+		armed = nil
+		call := ActCall{Tool: h.call(), Input: input, Replayed: replayed}
+		o, typed, sent := a.takeWheel(ctx, bud, cs, red.text, &h, &handovers, tk, q, &res, &frame, beat, len(secrets))
+		if h.By != ByClaude && h.Ended == "" {
+			armed = wasArmed // no page to drive yet: nothing happened
+			return o, h
+		}
+		scriptable, res.Script = false, []ScriptStep{}
+		if len(typed) > 0 {
+			red = red.withTyped(typed) // hidden from here on, everywhere
+		}
+		h.Note = red.text(h.Note) // what they typed is hidden in their word for Claude too
+		for _, x := range sent {
+			if len(res.SentByYou) < MaxBlockedRequests {
+				res.SentByYou = append(res.SentByYou, x)
+			}
+		}
+		if h.Ended != "" {
+			snap := pageSnapshot(lctx, cs)
+			quiet = sha(outlineOf(snap)) // the page they left: no rule stops the step on it again until it changes
+			o = h.told(a.confirmWithin(), func() string { return red.text(snap) }, sent)
+			if wasArmed != nil {
+				o += "\n" + yesCancelled
+			}
+			h.Call = len(res.Calls)
+			res.HandOvers = append(res.HandOvers, h)
+		}
+		if h.Ended == HandOverFinished {
+			// The person finished the step themselves (roadmap 12.3): it
+			// ends here, and Claude isn't asked again.
+			res.Ended, res.Text, res.StopReason = EndedByYou, finishedByYou, "finished_by_you"
+		}
+		o = red.text(o)
+		call.Output, call.IsError, call.URL = o, h.Ended != HandOverBack && h.Ended != HandOverFinished, red.text(currentURL(lctx, cs))
+		if call.URL != "" {
+			res.URL = call.URL
+		}
+		if f, ok := screenshot(lctx, cs, call.URL, len(secrets)); ok {
+			frame, call.Shot = f, "data:image/jpeg;base64,"+base64.StdEncoding.EncodeToString(f.JPEG)
+		}
+		res.Calls = append(res.Calls, call)
+		beat()
+		return o, h
+	}
+	// taken is the step pausing for a person who asked for the wheel
+	// themselves (Wheels.Take), if one did: before an action, never inside
+	// one. note is what Claude is told; it is false if no one asked, or no
+	// page is open yet to drive (they stay asked). stale is the turn of
+	// Claude's it happened in: the turn's later actions aren't run.
+	stale := -1
+	taken := func(replayed bool, note *string) bool {
+		if !tk.isAsked() {
+			return false
+		}
+		o, h := handOver(HandOver{By: ByPerson, Reason: TakenReason}, `{"by":"person"}`, replayed)
+		if h.Ended == "" {
+			return false
+		}
+		*note, stale = o, res.Turns
+		return true
+	}
+
+	// ruled is the step stopping for a person because a rule says so,
+	// without a turn of Claude (roadmap 12.3, rules.go): only where a
+	// person can take the wheel, and while the step may still ask for one.
+	// A rule never does anything else.
+	ruled := func(rule string, replayed bool, note *string) bool {
+		if rule == "" || a.Wheels == nil || handovers >= MaxHandOvers || lctx.Err() != nil {
+			return false
+		}
+		j, _ := json.Marshal(map[string]string{"by": ByRule, "rule": rule})
+		o, h := handOver(HandOver{By: ByRule, Rule: rule, Reason: RuleReasons[rule]}, string(j), replayed)
+		if h.Ended == "" {
+			return false
+		}
+		*note, stale = o, res.Turns
+		return true
+	}
 
 	// do runs one action, whoever chose it: Claude, or a replay of an
 	// earlier run's script (roadmap 9.9), through the same checks (the
@@ -401,6 +507,7 @@ func (a Act) Run(ctx context.Context, q ActQuestion) (ActResult, error) {
 		before := len(rec.Tools)
 		isErr, outcome = true, confirmAgain
 		redact := false
+		rule := "" // the rule that stops the step for a person here, if one does
 		var step ScriptStep
 		stepOK := false
 		switch {
@@ -412,45 +519,37 @@ func (a Act) Run(ctx context.Context, q ActQuestion) (ActResult, error) {
 			// Refused calls count too, so a page can't make the record
 			// grow without bound (review 39).
 			out = fmt.Sprintf("Not run: this step reached its limit of %d actions.", MaxToolCalls)
+		case stale == res.Turns && !replayed:
+			out = notRunStale
+		case b.Name != AskPersonTool && taken(replayed, &out):
+			// The person took the wheel before this action (roadmap 12.3):
+			// it isn't run, and Claude is told a person acted. What it would
+			// have typed isn't kept: no one checked the field it was for.
+			in := clip(string(b.Input), RecordedOutput)
+			if typesInto(b) {
+				in = redacted(b.Input)
+			}
+			res.Calls = append(res.Calls, ActCall{Tool: strings.TrimPrefix(b.Name, actConnector+"__"), Input: in, Output: notRunTaken, IsError: true, Replayed: replayed})
+			beat()
+			return red.text(notRunTaken + "\n" + out), true, personTook
 		case b.Name == AskPersonTool:
-			// A person takes the wheel (roadmap 9.10). What they did can't
-			// be replayed, so the step keeps no script.
-			armed = nil
-			scriptable, res.Script = false, []ScriptStep{}
+			// Claude asks for a person (roadmap 9.10).
 			var in struct {
 				Reason string `json:"reason"`
 			}
 			json.Unmarshal(b.Input, &in)
-			call := ActCall{Tool: AskPersonTool, Input: red.text(clip(string(b.Input), RecordedOutput)), Replayed: replayed}
-			o, isE, typed, sent := a.takeWheel(ctx, bud, cs, red.text, red.text(clip(strings.TrimSpace(in.Reason), 300)), &handovers, q, &res, &frame, beat, len(secrets))
-			if len(typed) > 0 {
-				red = red.withTyped(typed) // hidden from here on, everywhere
-			}
-			for _, x := range sent {
-				if len(res.SentByYou) < MaxBlockedRequests {
-					res.SentByYou = append(res.SentByYou, x)
-				}
-			}
-			if o == "" {
-				o = handedBack(red.text(pageSnapshot(lctx, cs)), sent)
-			}
-			o = red.text(o)
-			call.Output, call.IsError, call.URL = o, isE, red.text(currentURL(lctx, cs))
-			if call.URL != "" {
-				res.URL = call.URL
-			}
-			if f, ok := screenshot(lctx, cs, call.URL, len(secrets)); ok {
-				frame, call.Shot = f, "data:image/jpeg;base64,"+base64.StdEncoding.EncodeToString(f.JPEG)
-			}
-			res.Calls = append(res.Calls, call)
-			beat()
-			return o, isE, confirmAgain
+			o, h := handOver(HandOver{By: ByClaude, Reason: red.text(clip(strings.TrimSpace(in.Reason), 300))}, red.text(clip(string(b.Input), RecordedOutput)), replayed)
+			return o, h.Ended != HandOverBack, confirmAgain
 		case b.Name == ConfirmTool && !q.SendFreely:
 			armed = nil
 			var call ActCall
-			out, outcome, call = a.confirm(ctx, bud, cs, b, &confirms, q, &res, &frame, beat)
+			out, outcome, call = a.confirm(ctx, bud, cs, b, &confirms, q, &res, &frame, beat, tk.wanted())
 			call.Replayed = replayed
 			res.Calls = append(res.Calls, call)
+			if note := ""; outcome == confirmAgain && taken(replayed, &note) {
+				// They took the wheel instead of answering (roadmap 12.3).
+				return red.text(out + "\n" + note), true, personTook
+			}
 			if outcome == confirmYes {
 				armed = &call.Outline
 				if scriptable {
@@ -469,6 +568,9 @@ func (a Act) Run(ctx context.Context, q ActQuestion) (ActResult, error) {
 			}
 			if typesInto(b) && password(lctx, cs, b) {
 				out, redact = notPassword, true
+				if !movesFocus(b) && a.Wheels != nil && !unchanged(lctx, cs, quiet) {
+					rule = RulePassword // a password field to fill in: a person's to do
+				}
 				break
 			}
 			name := strings.TrimPrefix(b.Name, actConnector+"__")
@@ -543,10 +645,21 @@ func (a Act) Run(ctx context.Context, q ActQuestion) (ActResult, error) {
 				}
 			}
 			res.Calls = append(res.Calls, call)
+			if a.Wheels != nil && handovers < MaxHandOvers {
+				rule = stopRule(lctx, cs, quiet) // the page it left: a one-time code, or only a check that you're human
+			}
 		}
 		beat()
 		if out == "" {
 			out = "(no output)"
+		}
+		// A rule stops the step for a person at once, and Claude is told
+		// with the action's own answer (roadmap 12.3).
+		if note := ""; ruled(rule, replayed, &note) {
+			out += "\n\n" + note
+			if outcome = personCame; rule == RulePassword {
+				outcome = personTook // the action wasn't run
+			}
 		}
 		return red.text(out), isErr, outcome
 	}
@@ -603,6 +716,15 @@ func (a Act) Run(ctx context.Context, q ActQuestion) (ActResult, error) {
 		}
 		res.Text = clip(text.String(), RecordedOutput)
 		if len(uses) == 0 {
+			// A person who asked for the wheel as Claude was ending gets it
+			// first, and Claude is asked again (roadmap 12.3).
+			if note := ""; turn < MaxTurns && lctx.Err() == nil && len(res.Calls) < MaxToolCalls && taken(false, &note) {
+				if res.Ended == EndedByYou {
+					break
+				}
+				msgs = append(msgs, anthropic.NewBetaUserMessage(anthropic.NewBetaTextBlock(note)))
+				continue
+			}
 			res.Ended = endedBy(res.Text, hitLimit)
 			break
 		}
@@ -614,12 +736,15 @@ func (a Act) Run(ctx context.Context, q ActQuestion) (ActResult, error) {
 		var results []anthropic.BetaContentBlockParamUnion
 		cancelled := false
 		for _, b := range uses {
-			if cancelled { // nothing after a send the person didn't confirm
+			if cancelled || res.Ended == EndedByYou { // nothing after a send the person didn't confirm, or once they finished the step themselves
 				break
 			}
 			out, isErr, outcome := do(b, string(msg.StopReason), false, "")
 			cancelled = outcome == confirmEnd
 			results = append(results, anthropic.NewBetaToolResultBlock(b.ID, out, isErr))
+		}
+		if res.Ended == EndedByYou {
+			break
 		}
 		if cancelled {
 			res.Ended = EndedCancelled
@@ -645,9 +770,10 @@ func (a Act) Run(ctx context.Context, q ActQuestion) (ActResult, error) {
 // sends on the page the person saw (the call's Outline): the loop opens
 // reed's hold just for it. A no, no answer within ConfirmTimeout, no way
 // to ask, or too many sends, ends the step; a confirm with no summary is
-// refused, uncounted, and Claude may ask again. It returns what Claude is
-// told, the outcome, and the call as recorded.
-func (a Act) confirm(ctx context.Context, bud *budget, cs *mcp.ClientSession, b anthropic.BetaContentBlockUnion, n *int, q ActQuestion, res *ActResult, frame *reed.Frame, beat func()) (string, int, ActCall) {
+// refused, uncounted, and Claude may ask again; so may it when the person
+// takes the wheel instead of answering (taken, roadmap 12.3). It returns
+// what Claude is told, the outcome, and the call as recorded.
+func (a Act) confirm(ctx context.Context, bud *budget, cs *mcp.ClientSession, b anthropic.BetaContentBlockUnion, n *int, q ActQuestion, res *ActResult, frame *reed.Frame, beat func(), taken <-chan struct{}) (string, int, ActCall) {
 	var in struct {
 		Summary string `json:"summary"`
 	}
@@ -685,7 +811,8 @@ func (a Act) confirm(ctx context.Context, bud *budget, cs *mcp.ClientSession, b 
 	done := make(chan struct{})
 	var send bool
 	var err error
-	go func() { send, err = a.Confirm(wctx, *res.Pending); close(done) }()
+	pending := *res.Pending // read here: the wait may end before the question is put
+	go func() { send, err = a.Confirm(wctx, pending); close(done) }()
 	tick := time.NewTicker(10 * time.Second)
 	defer tick.Stop()
 wait:
@@ -693,6 +820,12 @@ wait:
 		select {
 		case <-done:
 			break wait
+		case <-taken:
+			// The person took the wheel instead of answering (roadmap 12.3):
+			// not a no, nothing is sent, and a yes that comes now is unused.
+			res.Pending = nil
+			call.Output = notConfirmedTaken
+			return call.Output, confirmAgain, call
 		case <-tick.C:
 			beat() // still waiting: not a hung step
 		}
@@ -717,6 +850,11 @@ const (
 	confirmAgain = iota // not asked: Claude may ask again
 	confirmYes          // the person said send
 	confirmEnd          // nothing is sent, and the step ends
+	// personTook: a person had the wheel before the action, which wasn't
+	// run; personCame: after it, when a rule stopped the step on the page
+	// it left (roadmap 12.3).
+	personTook
+	personCame
 )
 
 // runHold runs one of reed's hold scripts (reed.ReleaseJS, reed.CloseJS)
@@ -1027,7 +1165,7 @@ func ParseAct(out string) (r ActResult, ok bool) {
 		return ActResult{}, false
 	}
 	switch r.Ended {
-	case EndedFinished, EndedStopped, EndedMaxCalls, EndedMaxTurns, EndedTimeout, EndedError, EndedCancelled:
+	case EndedFinished, EndedStopped, EndedMaxCalls, EndedMaxTurns, EndedTimeout, EndedError, EndedCancelled, EndedByYou:
 	default:
 		return ActResult{}, false
 	}
@@ -1036,6 +1174,9 @@ func ParseAct(out string) (r ActResult, ok bool) {
 		if c.Shot != "" && !jpegData.MatchString(c.Shot) {
 			return ActResult{}, false
 		}
+	}
+	if !validHandOvers(r.HandOvers, len(r.Calls)) {
+		return ActResult{}, false
 	}
 	if !validScript(r.Script) || (r.ScriptInputs != "" && !sha256Hex.MatchString(r.ScriptInputs)) ||
 		r.Replay != nil && (r.Replay.Steps < 0 || r.Replay.Replayed < 0 || r.Replay.Replayed > r.Replay.Steps || r.Replay.At < 0) {
@@ -1074,7 +1215,7 @@ func ActCommand(a Act) weft.Arrow[plan.Input, string] {
 		}
 		if activity.IsActivity(ctx) {
 			a.OnProgress = func(r ActResult, f reed.Frame) {
-				activity.RecordHeartbeat(ctx, ActBeat{Frame: f, Pending: r.Pending, Wheel: r.Wheel})
+				activity.RecordHeartbeat(ctx, ActBeat{Frame: f, Pending: r.Pending, Wheel: r.Wheel, Take: r.Take})
 			}
 		}
 		ctx = stepContext(ctx, in.NodeID)

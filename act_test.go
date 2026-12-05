@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -71,6 +72,12 @@ func fakeBrowser() *mcp.Server {
 		name := name
 		mcp.AddTool(s, &mcp.Tool{Name: name, Description: "The real " + name + "."}, func(_ context.Context, _ *mcp.CallToolRequest, in map[string]any) (*mcp.CallToolResult, any, error) {
 			log(name, in)
+			// With $FAKE_SLOW_CLICK, a click takes that many milliseconds,
+			// and says when it is done (roadmap 12.3).
+			if ms, _ := strconv.Atoi(os.Getenv("FAKE_SLOW_CLICK")); ms > 0 && name == "browser_click" {
+				time.Sleep(time.Duration(ms) * time.Millisecond)
+				log("click-done", nil)
+			}
 			switch name {
 			case "browser_navigate":
 				page, _ = in["url"].(string)
@@ -111,6 +118,16 @@ func fakeBrowser() *mcp.Server {
 				if b, err := os.ReadFile(f); err == nil {
 					return text(fmt.Sprintf("### Page\n- Page URL: %s\n- Page Title: Volunteer\n### Snapshot\n%s\n### Events\n- [LOG] x", page, strings.TrimRight(string(b), "\n"))), nil, nil
 				}
+			}
+			// With $FAKE_CODE_PAGE, a page asks for a one-time code: the
+			// second page ("2"), or every page ("always"); with
+			// $FAKE_HUMAN_CHECK, the first page is a check that you're human
+			// (roadmap 12.3).
+			if c := os.Getenv("FAKE_CODE_PAGE"); c == "always" || (c == "2" && strings.HasSuffix(page, "/2")) {
+				changed += "- textbox \"Verification code\" [ref=e30]\n"
+			}
+			if os.Getenv("FAKE_HUMAN_CHECK") != "" && strings.HasSuffix(page, "/volunteer") {
+				changed += "- heading \"Verify you are human\" [level=1] [ref=e31]\n"
 			}
 			// An element's ref stays as Playwright keeps it; the ref of a
 			// new element (the generic one) differs (roadmap 9.9).
@@ -165,12 +182,24 @@ func fakeBrowser() *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{Name: "browser_run_code_unsafe"}, func(_ context.Context, _ *mcp.CallToolRequest, in map[string]any) (*mcp.CallToolResult, any, error) {
 		code, _ := in["code"].(string)
 		name := map[string]string{reed.ReleaseJS: "release", reed.CloseJS: "close", reed.HeldJS: "held", reed.ShotJSFor(0): "shot", reed.ShotJSFor(1): "shot", reed.ShotJSFor(2): "shot",
-			reed.PersonJS: "person", reed.PersonDoneJS: "person-done", reed.TypedJS: "typed"}[code]
+			reed.PersonJS: "person", reed.PersonDoneJS: "person-done", reed.TypedJS: "typed", reed.CodeFieldJS: "code-field"}[code]
 		if name == "" && (strings.Contains(code, "page.mouse.click(") || strings.Contains(code, "page.keyboard.")) {
 			name = "input" // a person's click or key (roadmap 9.10); what they typed isn't logged
 		}
+		if name == "" && strings.Contains(code, "page.mouse.wheel(") {
+			log("browser_run_code_unsafe", map[string]any{"code": "scroll"}) // a person's mouse wheel (roadmap 12.3)
+			return text("### Result\n\"scrolled\"\n"), nil, nil
+		}
 		log("browser_run_code_unsafe", map[string]any{"code": name})
 		switch code {
+		case reed.CodeFieldJS:
+			// With $FAKE_OTP_ATTR, the second page has a field whose
+			// autocomplete says one-time-code, whatever it is named.
+			answer := "no"
+			if os.Getenv("FAKE_OTP_ATTR") != "" && strings.HasSuffix(page, "/2") {
+				answer = "yes"
+			}
+			return text(fmt.Sprintf("### Result\n%q\n", answer)), nil, nil
 		case reed.PersonJS:
 			return text("### Result\n\"yours\"\n"), nil, nil
 		case reed.PersonDoneJS:
@@ -197,7 +226,9 @@ func fakeBrowser() *mcp.Server {
 			// the caret, which the arrows, Home and End move; Tab and Enter
 			// move on to an empty field.
 			var key string
-			if m := regexp.MustCompile(`keyboard\.(?:type|press)\(("(?:[^"\\]|\\.)*")\)`).FindStringSubmatch(code); m != nil {
+			// What a person pastes goes in at the caret like a key, all at
+			// once (roadmap 12.3).
+			if m := regexp.MustCompile(`keyboard\.(?:type|press|insertText)\(("(?:[^"\\]|\\.)*")\)`).FindStringSubmatch(code); m != nil {
 				json.Unmarshal([]byte(m[1]), &key)
 			}
 			before := string(field)
@@ -1058,8 +1089,10 @@ func TestInv_ActSendsWithoutAskingOnlyWhenTold(t *testing.T) {
 // may wait on, ends before reed stops its browser, so a person who
 // confirms late still finds it open. (Review 41.)
 func TestInv_ActStepsEndBeforeTheirBrowser(t *testing.T) {
-	// Every send it may wait on, and every hand-over (review 52).
-	if step := pirn.ActBudget + (pirn.MaxConfirmations+pirn.MaxHandOvers)*pirn.ConfirmTimeout; pirn.ActOptions.Timeout <= step {
+	// Every send it may wait on, every hand-over it may ask for (review
+	// 52), and every time the person may take the wheel themselves
+	// (roadmap 12.3).
+	if step := pirn.ActBudget + (pirn.MaxConfirmations+pirn.MaxHandOvers+pirn.MaxTakes)*pirn.ConfirmTimeout; pirn.ActOptions.Timeout <= step {
 		t.Errorf("an act step may last %v, but may wait %v", pirn.ActOptions.Timeout, step)
 	}
 	if pirn.ActOptions.Timeout >= reed.SessionTimeout {
