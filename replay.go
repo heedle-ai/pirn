@@ -437,6 +437,10 @@ func (a Act) replay(ctx, lctx context.Context, cs *mcp.ClientSession, q ActQuest
 			// this action, or a rule stopped the step for them, before it or
 			// on the page it left. What they did is in no script, so Claude
 			// carries on, told what do says of it (data already).
+			if res.Ended == EndedByYou { // and they finished the step themselves: nothing more is done
+				rp.At, rp.Why = i+1, "the person had the wheel there, and finished the step themselves"
+				return "", true
+			}
 			at := i
 			if outcome == personCame {
 				rp.Replayed++
