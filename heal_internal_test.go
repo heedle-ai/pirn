@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/heedle-ai/sley"
 )
 
 // The rules of heal.go, on outlines written here (roadmap 12.2). What an
@@ -299,5 +301,138 @@ func TestInv_FieldsATolerantReplayTrustsNothingBeside(t *testing.T) {
 		if got := secretField.MatchString(line); got != want {
 			t.Errorf("%s: %v", line, got)
 		}
+	}
+}
+
+// TestInv_ANameCloseEnoughToFindAgain: the threshold. A renamed element's
+// name is the recorded one's when they differ in case or spacing alone,
+// or by one edit that is at most a quarter of the longer name (a hyphen,
+// a colon, an asterisk, a typo mended, a plural). It isn't when a word
+// was added (the field may now ask for something else), when two edits
+// make the opposite ("Subscribe" and "Unsubscribe"), or when the name is
+// too short for one edit to mean little ("Mr" and "Mrs"). (Roadmap 12.2.)
+func TestInv_ANameCloseEnoughToFindAgain(t *testing.T) {
+	if RefindEdits != 1 || RefindShare != 4 || RefindMargin != RefindEdits+1 {
+		t.Errorf("the threshold is %d edits, a %dth of the name, margin %d", RefindEdits, RefindShare, RefindMargin)
+	}
+	for _, c := range []struct {
+		a, b string
+		ok   bool
+	}{
+		{"Email", "E-mail", true}, {"Email", "EMAIL", true}, {"Phone", "Phone:", true}, {"Email", "Email*", true}, {"Full name", "Full  Name", true},
+		{"Organisation", "Organization", true}, {"First name", "Firstname", true}, {"Adress", "Address", true}, {"Guest", "Guests", true}, {"ZIP", "Zip", true},
+		{"Email", "Email address", false}, {"Name", "Full name", false}, {"Address", "Email address", false}, {"Name", "Company name", false},
+		{"Subscribe", "Unsubscribe", false}, {"Include", "Exclude", false}, {"Sign in", "Sign up", false}, {"Activate", "Deactivate", false}, {"Follow", "Unfollow", false},
+		{"Mr", "Mrs", false}, {"On", "No", false}, {"He", "She", false}, {"ZIP", "ZIP:", true}, {"ID", "ID:", false},
+		{"First name", "Last name", false}, {"Phone", "Fax", false}, {"I accept the terms", "I don't accept the terms", false},
+	} {
+		d, within := sley.Distance(fold(c.a), fold(c.b), RefindEdits)
+		if got := within && closeEnough(fold(c.a), fold(c.b), d); got != c.ok {
+			t.Errorf("%q, now %q (%d edits): found again %v", c.a, c.b, d, got)
+		}
+	}
+}
+
+// TestInv_TheSamePlaceInItsForm: a renamed element is in the same place
+// when the form, aligned line by line with the recorded one (sley.Align),
+// is the recorded form but for the name: the element's own line renamed,
+// and the lines that carry the name (its label's text, in YAML's quotes
+// or not) renamed with it. So it is for the practice forms' renamed
+// labels as Playwright shows them; and not when two labels are swapped,
+// a line is added, the element moved, or the forms are too big to align,
+// which is refused at once (sley.ErrTooBig), never waited on. An element
+// named for a password, a code or a card is never looked for, nor taken.
+// (Roadmap 12.2.)
+func TestInv_TheSamePlaceInItsForm(t *testing.T) {
+	form := func(snap, ref string) ([]string, int) {
+		lines := strings.Split(snap, "\n")
+		at, _ := lineOfRef(lines, ref)
+		s, e, ok := regionOf(lines, at)
+		text, ok2 := regionText(lines[s:e], newRedactor(nil))
+		if !ok || !ok2 {
+			t.Fatalf("no form around %s", ref)
+		}
+		return strings.Split(text, "\n"), at - s
+	}
+	contact, email := form(contactSnap, "e7")
+	now := func(pairs ...string) string { return strings.NewReplacer(pairs...).Replace(contactSnap) }
+	for name, c := range map[string]struct {
+		snap, to, why string
+	}{
+		"renamed":       {now("Email", "E-mail"), "E-mail", ""},
+		"quoted text":   {now("text: Email", `text: "Email:"`, `textbox "Email"`, `textbox "Email:"`), "Email:", ""},
+		"only the box":  {now(`textbox "Email"`, `textbox "E-mail"`), "E-mail", ""},
+		"label differs": {now("text: Email", "text: Your address", `textbox "Email"`, `textbox "E-mail"`), "E-mail", "is in a form that changed in more than that name"},
+		"swapped":       {now("text: Email", "text: Phone", `textbox "Email" [ref=e7]`, `textbox "Phone" [ref=e7]`, "text: Phone", "text: E-mail", `textbox "Phone" [ref=e9]`, `textbox "E-mail" [ref=e9]`), "E-mail", "is in a form that changed in more than that name"},
+		"a line added":  {now("Email", "E-mail", "    - button", "    - paragraph: New\n    - button"), "E-mail", "is in a form that changed in more than that name"},
+		"its state":     {now(`textbox "Email" [ref=e7]`, `textbox "E-mail" [checked] [ref=e7]`), "E-mail", "isn't the recorded element under a new name"},
+	} {
+		ref := "e7"
+		if name == "swapped" {
+			ref = "e9"
+		}
+		cur, at := form(c.snap, ref)
+		if why := samePlace(contact, cur, email, at, "Email", c.to); (why == "") != (c.why == "") || !strings.Contains(why, c.why) {
+			t.Errorf("%s: %q", name, why)
+		}
+	}
+	// A dropdown with its options, inside a frame, as the drift course
+	// renames it.
+	often, at := form(iframeSnap, "f1e6")
+	cur, now2 := form(strings.ReplaceAll(iframeSnap, "How often", "How often?"), "f1e6")
+	if why := samePlace(often, cur, at, now2, "How often", "How often?"); why != "" {
+		t.Errorf("a dropdown: %s", why)
+	}
+	// Too big to align: refused at once.
+	big := make([]string, 60000)
+	for i := range big {
+		big[i] = fmt.Sprintf("  - text: %d", i)
+	}
+	if why := samePlace(make([]string, 100), big, 3, 3, "a", "b"); why != "is in a form too big to compare with the recorded one" {
+		t.Errorf("too big: %q", why)
+	}
+	// Never from or to a field named for a password, a code or a card.
+	tol := &tolerance{on: true, red: newRedactor(nil)}
+	pin := func(old, now string) string {
+		snap := strings.NewReplacer("Email", now).Replace(contactSnap)
+		rec, at := form(strings.NewReplacer("Email", old).Replace(contactSnap), "e7")
+		_, _, why := tol.refind(strings.Split(snap, "\n"), snap, Locator{Role: "textbox", Name: old}, rec, at, -1, map[string]bool{})
+		return why
+	}
+	for _, c := range [][3]string{{"PIN", "PIN:", "an element named for a password, a code or a card is never looked for"}, {"PINs", "PIN", `"PIN" is named for a password, a code or a card`}, {"Passcodes", "Passcode", "never looked for"}, {"Emai", "Email", ""}} {
+		if why := pin(c[0], c[1]); (why == "") != (c[2] == "") || !strings.Contains(why, c[2]) {
+			t.Errorf("%s, now %s: %q", c[0], c[1], why)
+		}
+	}
+}
+
+// TestInv_ATwinElsewhereIsNeverTakenForTheRecordedOne: an element is
+// found by its role, its name and which of the page's elements of that
+// role and name it is. When a twin appears elsewhere on the page (a
+// newsletter box called Email above a form with two boxes called Email),
+// that count lands on another box of the same form, which is line for
+// line the one recorded: the step still doesn't fit, because the element
+// found isn't on the recorded element's line. (Roadmap 12.2; review 51
+// round 2: two alike could swap.)
+func TestInv_ATwinElsewhereIsNeverTakenForTheRecordedOne(t *testing.T) {
+	page := `- generic [ref=e1]:
+  - heading "Join" [level=1] [ref=e2]
+  - generic [ref=e3]:
+    - textbox "Email" [ref=e4]
+    - textbox "Email" [ref=e5]
+    - button "Join" [ref=e6]`
+	red := newRedactor(nil)
+	second, ok := locatorOf(page, "e5", red)
+	st := near(ScriptStep{Tool: "browser_type", Targets: []Locator{second}}, []byte(`{"target":"e5"}`), page, red)
+	if !ok || second.Nth != 1 || len(st.Places) != 1 || st.Places[0].Line != 2 {
+		t.Fatalf("recorded as %+v %+v", second, st.Places)
+	}
+	tol := &tolerance{on: true, red: red}
+	if _, _, why := tol.fit(st, strings.Replace(page, "Join\" [level=1]", "Join us\" [level=1]", 1)); why != "" {
+		t.Errorf("a change elsewhere: %s", why)
+	}
+	twin := strings.Replace(page, "  - heading", "  - generic [ref=e7]:\n    - textbox \"Email\" [ref=e8]\n  - heading", 1)
+	if _, _, why := tol.fit(st, twin); !strings.Contains(why, "isn't where it was in its form") {
+		t.Errorf("a twin elsewhere: %q", why)
 	}
 }

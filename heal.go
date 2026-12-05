@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/heedle-ai/sley"
@@ -33,6 +34,33 @@ const (
 	// a step's regions together keep at most MaxOutline. A region past
 	// either is kept as its SHA-256 alone, which still matches it.
 	MaxRegion = 4 << 10
+	// RefindEdits is how far a renamed element's name may be from the
+	// recorded one to be the same element: one edit (a character added,
+	// dropped or changed, or two neighbours swapped: sley.Distance),
+	// ignoring case and spacing. One edit is a typo mended, a colon, a
+	// hyphen, an asterisk or a plural. Two already reach names that mean
+	// the opposite: "Subscribe" and "Unsubscribe", "Include" and
+	// "Exclude", "Sign in" and "Sign up" are two apart.
+	RefindEdits = 1
+	// RefindShare: and that one edit must be at most a quarter of the
+	// longer name, so a name under four characters is found again only if
+	// it differs in case or spacing alone: "Mr" and "Mrs", "On" and "No"
+	// are one edit apart.
+	RefindShare = 4
+	// RefindMargin is how much further from the recorded name every other
+	// element of that role on the page must be than the one taken: two
+	// edits, one more than RefindEdits. Distance is a metric, so an
+	// element within one edit of the one taken is within RefindEdits+1 of
+	// the recorded name: the margin leaves no other element that could
+	// itself pass for the one taken ("Address line 1" beside "Address
+	// line 2").
+	RefindMargin = 2
+	// MaxRefindName bounds, in characters, a name an element is looked
+	// for by, and MaxRefindRole the elements of one role on a page among
+	// which one is: past either the replay hands over rather than compare
+	// on.
+	MaxRefindName = 128
+	MaxRefindRole = 512
 )
 
 // difference says where page differs from want, the outline a script step
@@ -392,7 +420,10 @@ func fitNear(res *ActResult, size func() int) {
 // passcode, a PIN, a one-time or security code, or a card: a tolerant
 // replay takes nothing on trust on a page that has one. Playwright reads
 // the outline from every frame, another origin's too.
-var secretField = regexp.MustCompile(`(?im)^\s*- '?(?:textbox|searchbox|spinbutton|combobox)\b[^\n]*"[^"\n]*(pass ?word|passcode|passphrase|\bpin\b|security (?:code|answer)|one[- ]time|verification code|\botp\b|card ?number|\bcvc\b|\bcvv\b)[^"\n]*"`)
+var secretField = regexp.MustCompile(`(?im)^\s*- '?(?:textbox|searchbox|spinbutton|combobox)\b[^\n]*"[^"\n]*(` + secretWords + `)[^"\n]*"`)
+
+// secretWords are what such a field is named for.
+const secretWords = `pass ?word|passcode|passphrase|\bpin\b|security (?:code|answer)|one[- ]time|verification code|\botp\b|card ?number|\bcvc\b|\bcvv\b`
 
 // hasPassword asks the browser whether the page, or a frame or open
 // shadow root of it whose document it can see, has a password field,
@@ -418,8 +449,9 @@ func secretive(ctx context.Context, cs *mcp.ClientSession, snap string) bool {
 // On (:replay "tolerant"), an action may run on a page that changed, if
 // the change is somewhere else: each element it targets is found by role
 // and name as before, on the same line of a form or region that is, line
-// for line, the one recorded. It never lets a send through: a
-// confirmation, and the action after one, run only on exactly the
+// for line, the one recorded; or one element of a form, gone by its name,
+// is found again under a new one (refind). It never lets a send through:
+// a confirmation, and the action after one, run only on exactly the
 // recorded page, and once anything was let through, the next
 // confirmation is handed to Claude, who reads the page and tells the
 // person afresh what will be sent.
@@ -428,7 +460,9 @@ type tolerance struct {
 	script  []ScriptStep
 	red     redactor
 	let     int  // actions that ran on a page that differed
+	found   int  // elements found again under a new name, in those actions
 	pending bool // the action about to run is one of them
+	finding int  // and how many elements it found again
 }
 
 func newTolerance(q ActQuestion, script []ScriptStep, red redactor) *tolerance {
@@ -448,7 +482,11 @@ func (t *tolerance) step(ctx context.Context, cs *mcp.ClientSession, i int, st S
 		return st, ""
 	}
 	if st.Tool == ConfirmTool && t.let > 0 {
-		return st, fmt.Sprintf("the page changed since the recorded run (%s on a page that differed), and a replay never sends over a change: read the page and tell the person afresh what will be sent", plural(t.let, "action"))
+		what := plural(t.let, "action") + " on a page that differed"
+		if t.found > 0 {
+			what += ", " + plural(t.found, "element") + " found again under a new name"
+		}
+		return st, "the page changed since the recorded run (" + what + "), and a replay never sends over a change: read the page and tell the person afresh what will be sent"
 	}
 	if sha(outline) == st.OutlineSHA {
 		return st, ""
@@ -476,54 +514,322 @@ func (t *tolerance) step(ctx context.Context, cs *mcp.ClientSession, i int, st S
 	if errors.Is(tooBig, sley.ErrTooBig) {
 		return no("the page is too big to compare with the recorded one")
 	}
-	if why := t.fit(st, snap); why != "" {
+	targets, found, why := t.fit(st, snap)
+	if why != "" {
 		return no(why)
 	}
 	if secretive(ctx, cs, snap) {
 		return no("the page has, or may have, a field for a password, a code or a card, and nothing is taken on trust beside one")
 	}
-	st.OutlineSHA, t.pending = sha(outline), true
+	st.Targets, st.OutlineSHA = targets, sha(outline)
+	t.pending, t.finding = true, len(found)
 	return st, ""
 }
 
 // ran notes that the step the last call of step answered did run.
 func (t *tolerance) ran() {
 	if t.pending {
-		t.let, t.pending = t.let+1, false
+		t.let, t.found, t.pending = t.let+1, t.found+t.finding, false
 	}
 }
 
-// fit says why st's elements aren't where they were recorded on the page
-// snap shows, or "": each is found by role and name, on the same line of
-// a form or region that is, line for line, the one recorded.
-func (t *tolerance) fit(st ScriptStep, snap string) string {
+// Refound is an element a tolerant replay found again under a new name:
+// the locator recorded, the one taken for it, and how many edits apart
+// their names are.
+type Refound struct {
+	From  Locator `json:"from"`
+	To    Locator `json:"to"`
+	Edits int     `json:"edits"`
+}
+
+// fit says where st's elements are on the page snap shows: its targets as
+// they are found there, those found again under a new name, or why the
+// step doesn't fit the page. A step fits when every element is found by
+// role and name, on the same line of a form or region that is, line for
+// line, the one recorded; or when one element of a form is gone and
+// exactly one element can be taken for it (refind), the form otherwise
+// the one recorded.
+func (t *tolerance) fit(st ScriptStep, snap string) (targets []Locator, found []Refound, why string) {
 	lines := strings.Split(snap, "\n")
+	targets = append([]Locator(nil), st.Targets...)
+	// Where each region is now, by a target found in it; the targets gone.
+	type block struct {
+		start, end int
+		by         Locator
+		moved      bool // a target isn't on its line of it
+	}
+	now := make([]*block, len(st.Regions))
+	gone := make([][]int, len(st.Regions))
+	taken := map[string]bool{}
 	for k, l := range st.Targets {
 		p := st.Places[k]
-		want := st.Regions[p.Region]
 		ref, ok := refOf(snap, l, t.red)
 		if !ok {
-			return "the element it acts on isn't on the page any more"
+			gone[p.Region] = append(gone[p.Region], k)
+			continue
 		}
 		at, ok := lineOfRef(lines, ref)
 		if !ok {
-			return fmt.Sprintf("%s can't be placed on the page", l)
+			return nil, nil, fmt.Sprintf("%s can't be placed on the page", l)
 		}
 		s, e, ok := regionOf(lines, at)
 		if !ok {
-			return fmt.Sprintf("%s is no longer in a form of its own", l)
+			return nil, nil, fmt.Sprintf("%s is no longer in a form of its own", l)
 		}
-		text, ok := regionText(lines[s:e], t.red)
-		switch {
-		case !ok:
-			return fmt.Sprintf("the form around %s can't be compared", l)
-		case sha(text) != want.SHA && want.Text == "":
-			return fmt.Sprintf("the form around %s isn't the one recorded", l)
-		case sha(text) != want.SHA:
-			return fmt.Sprintf("the form around %s changed: %s", l, difference(want.Text, text))
-		case at-s != p.Line:
-			return fmt.Sprintf("%s isn't where it was in its form", l)
+		b := &block{start: s, end: e, by: l, moved: at-s != p.Line}
+		if was := now[p.Region]; was != nil && (was.moved || was.start != s) {
+			b = was
+			b.moved = true
 		}
+		now[p.Region], taken[ref] = b, true
+	}
+	for r, want := range st.Regions {
+		switch b := now[r]; {
+		case len(gone[r]) > 1:
+			return nil, nil, fmt.Sprintf("%d of its elements are gone from one form, %s among them", len(gone[r]), st.Targets[gone[r][0]])
+		case b != nil && b.moved && len(gone[r]) == 1:
+			return nil, nil, fmt.Sprintf("%s isn't where it was in its form", b.by)
+		case len(gone[r]) == 1:
+			k, start := gone[r][0], -1
+			if b != nil {
+				start = b.start
+			}
+			if want.Text == "" {
+				return nil, nil, fmt.Sprintf("%s is gone, and its form was too big to keep, so it can't be looked for", st.Targets[k])
+			}
+			to, d, why := t.refind(lines, snap, st.Targets[k], strings.Split(want.Text, "\n"), st.Places[k].Line, start, taken)
+			if why != "" {
+				return nil, nil, why
+			}
+			targets[k], found = to, append(found, Refound{From: st.Targets[k], To: to, Edits: d})
+		case b != nil:
+			text, ok := regionText(lines[b.start:b.end], t.red)
+			switch {
+			case !ok:
+				return nil, nil, fmt.Sprintf("the form around %s can't be compared", b.by)
+			case sha(text) != want.SHA && want.Text == "":
+				return nil, nil, fmt.Sprintf("the form around %s isn't the one recorded", b.by)
+			case sha(text) != want.SHA:
+				return nil, nil, fmt.Sprintf("the form around %s changed: %s", b.by, difference(want.Text, text))
+			case b.moved:
+				return nil, nil, fmt.Sprintf("%s isn't where it was in its form", b.by)
+			}
+		}
+	}
+	return targets, found, ""
+}
+
+// node is a line of an outline, read: how far it is indented, its role
+// and name, what follows them in its key (" [checked]"), and its text.
+type node struct {
+	indent     int
+	key        string // role, name and the rest, out of YAML's quotes
+	role, name string
+	rest       string
+	value      string
+}
+
+var nodeKey = regexp.MustCompile(`^([a-z]+)(?: "((?:[^"\\]|\\.)*)")?`)
+
+// nodeOf reads a line of an outline; ok is false for one that names no
+// element or text (a property, the fence around a snapshot).
+func nodeOf(line string) (n node, ok bool) {
+	if n.indent, ok = indentOf(line); !ok {
+		return n, false
+	}
+	s, after := line[n.indent+2:], ""
+	switch i := strings.Index(s, ": "); {
+	case strings.HasPrefix(s, "'"):
+		// A key in YAML's single quotes, a quote in it doubled.
+		end := 1
+		for ; end < len(s); end++ {
+			if s[end] == '\'' {
+				if end+1 < len(s) && s[end+1] == '\'' {
+					end++
+					continue
+				}
+				break
+			}
+		}
+		if end >= len(s) {
+			return n, false
+		}
+		n.key, after = strings.ReplaceAll(s[1:end], "''", "'"), s[end+1:]
+	case i >= 0:
+		n.key, after = s[:i], s[i:]
+	default:
+		n.key = strings.TrimSuffix(s, ":")
+	}
+	if v, has := strings.CutPrefix(after, ": "); has {
+		n.value = v
+		if u, err := strconv.Unquote(v); err == nil && strings.HasPrefix(v, `"`) {
+			n.value = u
+		} else if len(v) >= 2 && strings.HasPrefix(v, "'") && strings.HasSuffix(v, "'") {
+			n.value = strings.ReplaceAll(v[1:len(v)-1], "''", "'")
+		}
+	}
+	m := nodeKey.FindStringSubmatch(n.key)
+	if m == nil {
+		return n, false
+	}
+	n.role, n.name, n.rest = m[1], m[2], n.key[len(m[0]):]
+	if u, err := strconv.Unquote(`"` + m[2] + `"`); err == nil {
+		n.name = u
+	}
+	return n, true
+}
+
+// fold is a name as names are compared: lower case, runs of space as one.
+func fold(name string) string { return strings.Join(strings.Fields(strings.ToLower(name)), " ") }
+
+// closeEnough says whether a name d edits from another may be the same
+// element's: no edits at all, or at most RefindEdits, each at most one
+// RefindShare-th of the longer name.
+func closeEnough(a, b string, d int) bool {
+	return d == 0 || d <= RefindEdits && d*RefindShare <= max(len([]rune(a)), len([]rune(b)))
+}
+
+// secretName is a name for a password, a passcode, a PIN, a one-time or
+// security code, or a card: no element is found again from or to one.
+var secretName = regexp.MustCompile(`(?i)` + secretWords)
+
+var refMark = regexp.MustCompile(`\[ref=([a-z0-9]+)\]`)
+
+// refind looks for old, an element of a script step that the page (lines,
+// of snap) no longer has by its role and name, under a new name. It takes
+// the one element of the same role whose name is close enough to the
+// recorded one (closeEnough, by sley.Distance, the person's details as
+// placeholders) and clearly closer than any other element of that role on
+// the page (RefindMargin), if it sits in the same place of the same form:
+// rec is the form as recorded, line the element's line in it, and start,
+// if not negative, the line the form must begin on now. taken are refs
+// the step's other targets have. It answers the element's locator and how
+// many edits apart the names are, or why none is taken: when in doubt it
+// takes none, since a wrong element is far worse than a hand-over.
+func (t *tolerance) refind(lines []string, snap string, old Locator, rec []string, line, start int, taken map[string]bool) (to Locator, edits int, why string) {
+	no := func(format string, args ...any) (Locator, int, string) {
+		return Locator{}, 0, fmt.Sprintf("%s is gone, and ", old) + fmt.Sprintf(format, args...)
+	}
+	a := fold(old.Name)
+	switch {
+	case a == "":
+		return no("an element without a name is never looked for")
+	case len([]rune(a)) > MaxRefindName:
+		return no("its name is too long to look for another like it")
+	case secretName.MatchString(old.Name):
+		return no("an element named for a password, a code or a card is never looked for")
+	}
+	// Every element of its role on the page, never of another, by how far
+	// its name is from the recorded one: the nearest, and the next.
+	type near struct {
+		at   int
+		name string
+		d    int
+	}
+	var best, next *near
+	same := 0
+	for i, l := range lines {
+		n, ok := nodeOf(l)
+		if !ok || n.role != old.Role {
+			continue
+		}
+		if same++; same > MaxRefindRole {
+			return no("the page has too many elements of its role to tell apart")
+		}
+		name := t.red.text(n.name)
+		d, within := sley.Distance(a, fold(name), RefindEdits+RefindMargin-1)
+		if !within {
+			continue
+		}
+		switch c := (&near{i, name, d}); {
+		case best == nil || d < best.d:
+			best, next = c, best
+		case next == nil || d < next.d:
+			next = c
+		}
+	}
+	switch {
+	case best == nil || !closeEnough(a, fold(best.name), best.d):
+		return no("no %s on the page has a name within %s of it", old.Role, plural(RefindEdits, "edit"))
+	case next != nil && next.d < best.d+RefindMargin:
+		return no("%q and %q are both too close to its name to tell apart", best.name, next.name)
+	case secretName.MatchString(best.name):
+		return no("%q is named for a password, a code or a card", best.name)
+	}
+	m := refMark.FindStringSubmatch(lines[best.at])
+	if m == nil || taken[m[1]] {
+		return no("%q can't be acted on, or the step already acts on it", best.name)
+	}
+	s, e, ok := regionOf(lines, best.at)
+	if !ok || start >= 0 && s != start {
+		return no("%q isn't in the form it was in", best.name)
+	}
+	text, ok := regionText(lines[s:e], t.red)
+	if !ok {
+		return no("the form around %q can't be compared", best.name)
+	}
+	if why := samePlace(rec, strings.Split(text, "\n"), line, best.at-s, old.Name, best.name); why != "" {
+		return no("%q %s", best.name, why)
+	}
+	to, ok = locatorOf(snap, m[1], t.red)
+	if !ok || to.Role != old.Role {
+		return no("%q can't be named by role and name", best.name)
+	}
+	return to, best.d, ""
+}
+
+// samePlace says why the element on line u of cur, a form as the page
+// shows it now, isn't in the place the element on line t of rec, that
+// form as recorded, was; or "". The two are aligned line by line
+// (sley.Align: lines that are the same in both, in order), and the place
+// of a line that changed is between the same unchanged neighbours. The
+// element is in the same place when its line is the recorded element's
+// line renamed, and every other line that changed is one that carries the
+// name (its label's text) with the new name in the old one's place: the
+// form is the one recorded but for the name. A line added or gone, or
+// changed in any other way, and it isn't.
+func samePlace(rec, cur []string, t, u int, oldName, newName string) string {
+	pairs, err := sley.Align(len(rec), len(cur), func(i, j int) int {
+		if rec[i] == cur[j] {
+			return 1
+		}
+		return 0
+	})
+	if err != nil {
+		return "is in a form too big to compare with the recorded one"
+	}
+	renamed := func(s string) string { return strings.ReplaceAll(s, oldName, newName) }
+	changed := func() string {
+		return "is in a form that changed in more than that name: " + difference(strings.Join(rec, "\n"), strings.Join(cur, "\n"))
+	}
+	seen := false
+	i, j := 0, 0
+	for _, p := range append(pairs, sley.Pair{A: len(rec), B: len(cur)}) {
+		// The lines that changed between two that didn't.
+		if p.A-i != p.B-j {
+			return changed()
+		}
+		for ; i < p.A; i, j = i+1, j+1 {
+			r, okR := nodeOf(rec[i])
+			c, okC := nodeOf(cur[j])
+			same := okR && okC && r.indent == c.indent && r.role == c.role
+			switch {
+			case i == t && j == u:
+				// The element itself: its line, but for the name.
+				if !same || r.name != oldName || c.name != newName || r.rest != c.rest || renamed(r.value) != c.value {
+					return "isn't the recorded element under a new name"
+				}
+				seen = true
+			case i == t || j == u:
+				return "isn't in the same place in its form"
+			case !same || renamed(r.key) != c.key || renamed(r.value) != c.value:
+				return changed()
+			}
+		}
+		i, j = p.A+1, p.B+1
+	}
+	if !seen {
+		return "isn't in the same place in its form"
 	}
 	return ""
 }

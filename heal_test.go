@@ -515,12 +515,142 @@ func TestInv_WikiSaysHowAPageMayChange(t *testing.T) {
 	if err := d.Decode(&shown); err != nil || !reflect.DeepEqual(shown.Regions, fill.Regions) || !reflect.DeepEqual(shown.Places, fill.Places) {
 		t.Errorf("the wiki shows %+v (%v); the step keeps %+v %+v", shown, err, fill.Regions, fill.Places)
 	}
+	if pirn.RefindEdits != 1 || pirn.RefindShare != 4 || pirn.RefindMargin != 2 {
+		t.Errorf("the wiki says one edit, a quarter of the name, two edits further; the code says %d, a %dth, %d", pirn.RefindEdits, pirn.RefindShare, pirn.RefindMargin)
+	}
 	for _, want := range []string{
 		fmt.Sprintf("over %d KiB (`MaxRegion`)", pirn.MaxRegion>>10),
 		fmt.Sprintf("the %d KiB (`MaxOutline`)", pirn.MaxOutline>>10),
+		"one edit away (`RefindEdits`", "at most a quarter of the longer name (`RefindShare`)", "at least two edits further from the recorded name than the one taken (`RefindMargin`, one more than `RefindEdits`)",
+		fmt.Sprintf("among at most %d of its role (`MaxRefindRole`)", pirn.MaxRefindRole), fmt.Sprintf("a name of at most %d characters (`MaxRefindName`)", pirn.MaxRefindName),
 	} {
 		if !strings.Contains(sec, want) {
 			t.Errorf("the wiki doesn't say %q", want)
 		}
+	}
+}
+
+// A label renamed: the Name field's label gains a colon, as Playwright
+// then shows it (a text ending in a colon is in YAML's quotes), and the
+// box is a new element with a ref of its own.
+var renamed = strings.NewReplacer("text: Name", `text: "Name:"`, `textbox "Name" [ref=e5]`, `textbox "Name:" [ref=e50]`).Replace(volunteer)
+
+// TestInv_TolerantReplayFindsARenamedElementAgain: when the recorded
+// role and name are gone, a tolerant replay takes the one element of the
+// same role, in the same place of a form otherwise the one recorded,
+// whose name is one edit from the recorded one (or differs only in case),
+// and does the recorded action on it; the send is then Claude's to ask
+// about. The step is recorded on the page as it is now, under the new
+// name, so the next run replays it exactly, without Claude. An exact
+// replay hands the renamed field to Claude, as it always did. (Roadmap
+// 12.2.)
+func TestInv_TolerantReplayFindsARenamedElementAgain(t *testing.T) {
+	set := servePage(t, volunteer)
+	exact, prev := recordedAs(t, signUp), recordedAs(t, tolerantSignUp)
+	for name, c := range map[string]struct{ page, now string }{
+		"one edit":  {renamed, "Name:"},
+		"case only": {strings.NewReplacer("text: Name", "text: NAME", `textbox "Name" [ref=e5]`, `textbox "NAME" [ref=e50]`).Replace(volunteer), "NAME"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			set(c.page)
+			res, _, b, _ := again(t, signUp, exact, finished)
+			if rp := res.Replay; rp.Replayed != 1 || rp.At != 2 || !strings.Contains(rp.Why, `it has no getByRole("textbox", { name: "Name", exact: true })`) || strings.Contains(codes(t, b), "browser_fill_form") {
+				t.Errorf("an exact replay: %+v", rp)
+			}
+			res, _, b, asked := again(t, tolerantSignUp, prev, actTurn("tool_use", look), actTurn("tool_use", askToSend), actTurn("tool_use", next), finished)
+			rp := res.Replay
+			if rp == nil || rp.Replayed != 2 || rp.At != 3 || !rp.HandedOver || !strings.Contains(rp.Why, "1 element found again under a new name") || res.Ended != pirn.EndedFinished || *asked != 1 {
+				t.Fatalf("a tolerant replay: %+v, ended %s, asked %d", rp, res.Ended, *asked)
+			}
+			// The recorded fill went to the renamed box.
+			data, _ := os.ReadFile(b.calls)
+			if !strings.Contains(string(data), `browser_fill_form {"fields":[{"name":"Name","target":"e50","type":"textbox","value":"Ada"}]}`) || strings.Count(string(data), "browser_fill_form") != 1 {
+				t.Errorf("the browser ran:\n%s", data)
+			}
+			// Its script is of the page as it is now: the next run is exact.
+			fill := res.Script[1]
+			if fill.Targets[0] != (pirn.Locator{Role: "textbox", Name: c.now}) || !fill.Replayed || !strings.Contains(fill.Outline, fmt.Sprintf("- textbox %q", c.now)) || !strings.Contains(fill.Regions[0].Text, fmt.Sprintf("- textbox %q", c.now)) {
+				t.Errorf("the new script's fill: %+v", fill)
+			}
+			if res, _, _, _ := again(t, tolerantSignUp, res); res.Replay.Replayed != 4 || res.Replay.HandedOver || res.Turns != 0 {
+				t.Errorf("the next run: %+v", res.Replay)
+			}
+		})
+	}
+}
+
+// TestInv_RefindTakesNothingInDoubt: a renamed element is found again
+// only when there is no doubt. Never across a role (a textbox is never
+// taken for a button of that name); never one whose name is further than
+// one edit; never when another element of that role is nearly as close;
+// never out of place (moved in its form, or two labels swapped and
+// renamed); never in a form that changed in more than the name. Each
+// hands over before the action, which runs on nothing. (Roadmap 12.2: a
+// wrong element is far worse than a hand-over.)
+func TestInv_RefindTakesNothingInDoubt(t *testing.T) {
+	set := servePage(t, volunteer)
+	prev := recordedAs(t, tolerantSignUp)
+	box := func(label, ref string) string {
+		return fmt.Sprintf("    - generic [ref=%sw]:\n      - text: %s\n      - textbox %q [ref=%s]\n", ref, label, label, ref)
+	}
+	form := func(fields ...string) string {
+		return "- generic [active] [ref=e1]:\n  - heading \"Volunteer\" [level=1] [ref=e2]\n  - generic [ref=e3]:\n" + strings.Join(fields, "") + "    - button \"Next\" [ref=e8]"
+	}
+	for name, c := range map[string]struct{ page, why string }{
+		"another role":        {strings.Replace(renamed, `textbox "Name:"`, `button "Name:"`, 1), "no textbox on the page has a name within 1 edit of it"},
+		"too far":             {strings.NewReplacer("text: Name", "text: Full name", `textbox "Name" [ref=e5]`, `textbox "Full name" [ref=e50]`).Replace(volunteer), "no textbox on the page has a name within 1 edit of it"},
+		"two as close":        {strings.Replace(renamed, "  - heading", "  - generic [ref=e60]:\n    - textbox \"Name.\" [ref=e61]\n  - heading", 1), `"Name." and "Name:" are both too close to its name to tell apart`},
+		"moved":               {form(box("Email", "e7"), box("Name:", "e50")), `"Name:" is in a form that changed in more than that name`},
+		"swapped and renamed": {form(box("Email:", "e7"), box("Name:", "e50")), `"Name:" is in a form that changed in more than that name`},
+		"more changed":        {form(box("Name:", "e50"), box("Email", "e7"), box("Company", "e70")), `"Name:" is in a form that changed in more than that name`},
+		"its line changed":    {strings.Replace(renamed, `textbox "Name:" [ref=e50]`, `textbox "Name:" [disabled] [ref=e50]`, 1), `"Name:" isn't the recorded element under a new name`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			set(c.page)
+			res, _, b, asked := again(t, tolerantSignUp, prev, finished)
+			rp := res.Replay
+			if rp == nil || rp.Replayed != 1 || rp.At != 2 || !rp.HandedOver || !strings.Contains(rp.Why, `the replay didn't carry on, because getByRole("textbox", { name: "Name", exact: true }) is gone, and `+c.why) {
+				t.Fatalf("replay: %+v", rp)
+			}
+			if c := codes(t, b); strings.Contains(c, "browser_fill_form") || strings.Contains(c, "browser_click") || *asked != 0 {
+				t.Errorf("it acted: %s", c)
+			}
+		})
+	}
+}
+
+// TestInv_RefindComparesNamesWithDetailsAsPlaceholders: a recorded name
+// that showed one of the person's details is kept with the placeholder,
+// and a new name is compared the same way, so a button that greets the
+// person by name is found again when a character is added to it, and no
+// value is ever in the record. (Roadmap 12.2; review 51.)
+func TestInv_RefindComparesNamesWithDetailsAsPlaceholders(t *testing.T) {
+	greeting := strings.Replace(volunteer, `button "Next" [ref=e8]`, `button "Continue as Ada Lovelace" [ref=e8]`, 1)
+	set := servePage(t, greeting)
+	q := tolerantSignUp
+	q.Uses = []string{"name"}
+	profile := func(context.Context, string) (string, bool, error) { return "Ada Lovelace", true, nil }
+	a, _ := newAct(t, newActAPI(t, actTurn("tool_use", navigate), actTurn("tool_use", browserUse("c", "browser_click", `{"element":"Continue","target":"e8"}`)), finished))
+	a.Profile = profile
+	first, err := a.Run(context.Background(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first = roundTrip(t, first)
+	if len(first.Script) != 2 || first.Script[1].Targets[0].Name != "Continue as ⟨name⟩" {
+		t.Fatalf("script: %+v", first.Script)
+	}
+	set(strings.Replace(greeting, `"Continue as Ada Lovelace" [ref=e8]`, `"Continue as Ada Lovelace!" [ref=e80]`, 1))
+	a, b := newAct(t, noClaude(t))
+	a.Profile, a.Script = profile, from(first, nil)
+	res, err := a.Run(context.Background(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res = roundTrip(t, res)
+	data, _ := os.ReadFile(b.calls)
+	if rp := res.Replay; rp == nil || rp.Replayed != 2 || rp.HandedOver || res.Script[1].Targets[0].Name != "Continue as ⟨name⟩!" ||
+		!strings.Contains(string(data), `browser_click {"element":"Continue","target":"e80"}`) || strings.Contains(string(must(json.Marshal(res))), "Lovelace") {
+		t.Errorf("%+v, script %+v, browser:\n%s", res.Replay, res.Script, data)
 	}
 }
