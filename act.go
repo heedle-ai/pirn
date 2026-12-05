@@ -1041,6 +1041,9 @@ func ParseAct(out string) (r ActResult, ok bool) {
 		r.Replay != nil && (r.Replay.Steps < 0 || r.Replay.Replayed < 0 || r.Replay.Replayed > r.Replay.Steps || r.Replay.At < 0) {
 		return ActResult{}, false
 	}
+	if !validTolerated(r.Replay) { // what a tolerant replay says it did (roadmap 12.2)
+		return ActResult{}, false
+	}
 	return r, true
 }
 

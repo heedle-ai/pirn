@@ -196,6 +196,8 @@ The check is of the whole page, before each action, so it stops at the first act
 
 ### A page that changed a little
 
+[[/images/heal.svg|alt=A tolerant replay on a page that differs from the recorded one: a send (a confirmation, or the action after one) goes to Claude; otherwise the action's element is looked for by role and name, or one edit away in the same place; if its own form isn't line for line the one recorded, or the page has a field for a password, a code or a card, Claude carries on, told where and why; otherwise the recorded action runs, recorded on the page as it is now, and the next confirmation is Claude's, who tells you afresh what will be sent; the record keeps each action that ran on a changed page and each element found again, from, to and how many edits apart]]
+
 An exact replay does nothing on a page that isn't the one recorded, so one line changed anywhere (a date, a headline, a cookie banner) hands the rest of the form to Claude. A program can ask for a **tolerant** replay instead (roadmap 12.2):
 
 ```lisp
@@ -235,9 +237,17 @@ A step on no element (opening a page, pressing a key, a confirmation), or with a
 - **In the same place of the same form**: the form as it is now is aligned, line by line, with the form the step kept (sley's `Align`: the lines that are the same in both, in order). The element must sit where the recorded one sat, between the same unchanged lines; its line must be the recorded line but for the name; and every other line that changed must be one that carries the name (its label's text) with the new name in the old one's place. A line added or gone, a second rename, another state, an element moved: the form isn't the recorded one, and the replay hands over. So does a form whose text was too big to keep, or two forms too big to align.
 - **Never to or from a password, a code or a card**: an element whose recorded or new name is one for a password, a passcode, a PIN, a one-time or security code or a card is never looked for and never taken, on top of the rule for the whole page.
 
-Two labels swapped are never found again: each recorded name is still on the page, so nothing is looked for, and the form isn't, line for line, the one recorded. One element of a form may be found again in one step; two gone at once hand over. An element is looked for among at most 512 of its role (`MaxRefindRole`), by a name of at most 128 characters (`MaxRefindName`). When anything is in doubt the replay hands over: a wrong element is far worse than a hand-over. The action then runs on the element found, and is recorded under its new name, on the page as it is now, so the next run replays it exactly.
+Two labels swapped are never found again: each recorded name is still on the page, so nothing is looked for, and the form isn't, line for line, the one recorded. One action finds at most one element again: two of its elements gone at once is more than a name changing, and hands over. An element is looked for among at most 512 of its role (`MaxRefindRole`), by a name of at most 128 characters (`MaxRefindName`). When anything is in doubt the replay hands over: a wrong element is far worse than a hand-over. The action then runs on the element found, and is recorded under its new name, on the page as it is now, so the next run replays it exactly.
 
-A record of every action that ran on a page that differed, and of each element found again, is **Planned** (roadmap 12.2); until then a tolerant replay says how many there were where it hands over at a confirmation.
+**The record says so.** A replay's record (`replay`) lists, in `tolerated`, every action it did although the page differed: which action, where the page differed (the first lines of the edit script between the recorded outline and the page, at most 1 KiB, `MaxChanged`; never in the action's own form), and each element it found again, from, to and how many edits apart. The replay of the fill above, on a page whose Name label had gained a colon:
+
+```json
+{"tolerated": [{"at": 2, "changed": "\"- text: Name\" is now \"- text: \\\"Name:\\\"\"; \"- textbox \\\"Name\\\"\" is now \"- textbox \\\"Name:\\\"\"", "refound": [{"from": {"role": "textbox", "name": "Name"}, "to": {"role": "textbox", "name": "Name:"}, "edits": 1}]}]}
+```
+
+The same words are where the run page already shows a replay: in the reason it handed over (`why`: "the page changed since the recorded run, and a replay never sends over a change … (action 2 ran although …)"), which Claude is told too, once; and, when a replay did the whole script, in the step's answer ("Replayed, without Claude, the 2 actions … Since that run the page had changed, somewhere else than in the forms acted on: …"). Your details show as their placeholders there, as everywhere. A record that says a replay tolerated what none can have (an action its script doesn't have, an element found again across a role or further than `RefindEdits`) isn't an act record (`TestInv_TheRecordSaysWhatWasTolerated`).
+
+**The next run is exact again.** Every action a tolerant replay does is recorded as any action is: on the page as it is now, with its elements as they are named now. So the step's own script is of the changed page, and the next run of the program replays it exactly, tolerating nothing, until the page changes again.
 
 ### Take the wheel
 
