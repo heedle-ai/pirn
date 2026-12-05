@@ -64,7 +64,7 @@ func TestInv_OnlyTheSDKTalksToClaude(t *testing.T) {
 				"replay.go":    {"github.com/modelcontextprotocol/go-sdk/mcp"},                                        // reading the page a replay checks (roadmap 9.9)
 				"wheel.go":     {"github.com/modelcontextprotocol/go-sdk/mcp", "crypto/rand", "sync", "unicode/utf8"}, // a person drives (roadmap 9.10)
 				"meter.go":     {"sync"},                                                                              // calls noted from concurrent requests (roadmap 10.4.1)
-				"heal.go":      {"github.com/heedle-ai/sley"},                                                         // where a page differs: heedle-ai's matching kernel, standard library only (roadmap 12.2)
+				"heal.go":      {"github.com/heedle-ai/sley", "github.com/modelcontextprotocol/go-sdk/mcp"},           // where a page differs: heedle-ai's matching kernel, standard library only; and asking the browser for a password field (roadmap 12.2)
 			}
 			if !allowed[p] && !slices.Contains(except[f], p) {
 				bad = append(bad, f+": "+p)

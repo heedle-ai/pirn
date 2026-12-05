@@ -27,7 +27,8 @@ import (
 const (
 	// Replay is the option that turns replay off for a step:
 	// :replay "off" forces Claude (and :replay "on", the default, is
-	// accepted too).
+	// accepted too). :replay "tolerant" lets a replay act on a page that
+	// changed somewhere else (heal.go, roadmap 12.2).
 	Replay = ":replay"
 	// MaxOutline bounds the page outline a script step keeps as text; it
 	// is matched by its SHA-256, which covers the whole outline.
@@ -46,6 +47,12 @@ type ScriptStep struct {
 	Outline    string    `json:"outline"`
 	OutlineSHA string    `json:"outlineSha256"`
 	Replayed   bool      `json:"replayed,omitempty"` // done by a replay, not by Claude
+	// Regions and Places are kept by a step whose program says
+	// :replay "tolerant" (roadmap 12.2): the form or region each target
+	// sat in, and where in it (heal.go). A step without them replays only
+	// on exactly the recorded page.
+	Regions []Region `json:"regions,omitempty"`
+	Places  []Place  `json:"places,omitempty"`
 }
 
 // Locator is an element as Playwright finds it by role and name
@@ -372,6 +379,7 @@ func (a Act) replay(ctx, lctx context.Context, cs *mcp.ClientSession, q ActQuest
 		rp.HandedOver, rp.At, rp.Why = true, 1, why
 		return "", false
 	}
+	tol := newTolerance(q, prev.Result.Script, red) // :replay "tolerant" (heal.go, roadmap 12.2)
 	var did []string
 	stop := func(i int, why, snap string) (string, bool) {
 		rp.HandedOver, rp.At, rp.Why = true, i+1, clip(why, 1024)
@@ -412,6 +420,12 @@ func (a Act) replay(ctx, lctx context.Context, cs *mcp.ClientSession, q ActQuest
 			return stop(i, "the page asks for a card, and a replay never pays", snap)
 		}
 		outline := red.text(outlineOf(snap))
+		// A tolerant replay may let the action run on a page that changed
+		// somewhere else: then st is the step as it fits this page.
+		st, why := tol.step(lctx, cs, i, st, snap, outline)
+		if why != "" {
+			return stop(i, why, snap)
+		}
 		if sha(outline) != st.OutlineSHA {
 			// Where it differs: the element the action is on, if that is
 			// what's gone (a renamed field), else the first lines of the
@@ -438,6 +452,7 @@ func (a Act) replay(ctx, lctx context.Context, cs *mcp.ClientSession, q ActQuest
 			return stop(i, "the browser answered: "+clip(out, 300), "")
 		}
 		rp.Replayed++
+		tol.ran()
 		did = append(did, red.text(st.String()))
 	}
 	res.Ended = EndedFinished
@@ -461,8 +476,9 @@ var scripted = func() map[string]bool {
 
 // validScript says whether every step of a script is one a replay can
 // read: a tool it may name, an input that is a JSON object whose every
-// "@n" target names one of its locators, each with a role, and the
-// outline's SHA-256.
+// "@n" target names one of its locators, each with a role, the outline's
+// SHA-256, and, if it keeps where its targets sat, a place for each in a
+// region it keeps (validNear).
 func validScript(script []ScriptStep) bool {
 	for _, st := range script {
 		var in map[string]any
@@ -489,7 +505,7 @@ func validScript(script []ScriptStep) bool {
 				}
 			}
 		}
-		if !named {
+		if !named || !validNear(st) {
 			return false
 		}
 	}
