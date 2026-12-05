@@ -93,7 +93,7 @@ func TestInv_PersonTakesTheWheelThemselves(t *testing.T) {
 	api := newActAPI(t, actTurn("tool_use", navigate), actTurn("tool_use", browserUse("t2", "browser_type", `{"element":"Name","target":"e5","text":"Grace"}`)),
 		actTurn("tool_use", look), finished)
 	a, b := newAct(t, api)
-	a.Budget = 6 * time.Second // the wait doesn't count against it
+	a.Budget = 8 * time.Second // the wait doesn't count against it
 	var mu sync.Mutex
 	var beats []string
 	var kept *pirn.Wheel
@@ -110,7 +110,7 @@ func TestInv_PersonTakesTheWheelThemselves(t *testing.T) {
 			w.Key(k)
 		}
 		os.WriteFile(echo, []byte("- textbox \"User\" [ref=e20]: ada.secret\n- textbox \"Code\" [ref=e21]: x9\n- text: otp-code-5521\n- text: ADA.SECRET"), 0o644)
-		time.Sleep(6500 * time.Millisecond) // longer than the whole budget
+		time.Sleep(8500 * time.Millisecond) // longer than the whole budget
 		w.HandBack()
 		if err := w.Key("z"); !errors.Is(err, pirn.ErrNotWaiting) {
 			t.Errorf("a key just after hand back: %v", err)
@@ -520,5 +520,91 @@ func TestInv_TakeStopsAReplay(t *testing.T) {
 		if !strings.Contains(string(first), want) {
 			t.Errorf("Claude wasn't told %q: %s", want, first)
 		}
+	}
+}
+
+// TestInv_PersonScrollsAndPastes: while a person drives, the mouse wheel
+// scrolls the page, and what they paste goes to the focused field as
+// typed by them: it is hidden like anything they type, whole and line by
+// line, in the record, in everything Claude is sent, in every beat and in
+// the browser's log. A scroll off the page or too far, and a paste that
+// is empty, too long or not text, reach no browser; nor does either once
+// they have handed back. (Roadmap 12.3.)
+func TestInv_PersonScrollsAndPastes(t *testing.T) {
+	echo := filepath.Join(t.TempDir(), "echo")
+	t.Setenv("FAKE_ECHO_FILE", echo)
+	const pasted = "pasted-s3cret-77\nline two of it"
+	api := newActAPI(t, actTurn("tool_use", navigate), actTurn("tool_use", askPerson), actTurn("tool_use", look), finished)
+	a, b := newAct(t, api)
+	var mu sync.Mutex
+	var beats []string
+	var kept *pirn.Wheel
+	driver(t, &a, func(w *pirn.Wheel) {
+		kept = w
+		for name, err := range map[string]error{
+			"a scroll off the page": w.Scroll(reed.Width, 10, 0, 100), "a scroll of nothing": w.Scroll(10, 10, 0, 0), "a scroll too far": w.Scroll(10, 10, 0, reed.MaxScroll+1),
+			"an empty paste": w.Paste(""), "a paste too long": w.Paste(strings.Repeat("a", reed.MaxPaste+1)), "a paste of a control character": w.Paste("a\x00b"),
+		} {
+			if !errors.Is(err, reed.ErrInvalid) {
+				t.Errorf("%s: %v", name, err)
+			}
+		}
+		if c := codes(t, b); strings.Contains(c, "scroll") || strings.Contains(c, "input") {
+			t.Errorf("a refused scroll or paste reached the browser: %s", c)
+		}
+		if err := w.Scroll(100, 200, 0, 300); err != nil {
+			t.Error(err)
+		}
+		if err := w.Click(100, 200); err != nil {
+			t.Error(err)
+		}
+		if err := w.Paste(pasted); err != nil {
+			t.Error(err)
+		}
+		// The page shows what was pasted: in its field, and a line of it alone.
+		os.WriteFile(echo, []byte("- textbox \"Message\" [ref=e20]: pasted-s3cret-77 line two of it\n- text: LINE TWO OF IT\n- text: pasted-s3cret-77"), 0o644)
+		w.HandBack()
+	})
+	progress := a.OnProgress
+	a.OnProgress = func(r pirn.ActResult, f reed.Frame) {
+		j, _ := json.Marshal(pirn.ActBeat{Frame: f, Pending: r.Pending, Wheel: r.Wheel, Take: r.Take})
+		mu.Lock()
+		beats = append(beats, string(j))
+		mu.Unlock()
+		progress(r, f)
+	}
+	res, err := a.Run(context.Background(), signUp)
+	if err != nil || res.Ended != pirn.EndedFinished {
+		t.Fatalf("%v %s: %s", err, res.Ended, did(res))
+	}
+	c := codes(t, b)
+	if strings.Count(c, "scroll") != 1 || strings.Count(c, "input") != 2 || !strings.Contains(c, "person browser_tabs shot scroll browser_tabs shot input") {
+		t.Errorf("the browser ran: %s", c)
+	}
+	out, _ := json.Marshal(res)
+	sent, _ := json.Marshal(api.reqs)
+	logged, _ := os.ReadFile(b.calls)
+	mu.Lock()
+	all := strings.Join(beats, "\n")
+	mu.Unlock()
+	for where, text := range map[string]string{"the record": string(out), "Claude's requests": string(sent), "the beats": all, "the browser's log": string(logged)} {
+		for _, typed := range []string{"pasted-s3cret-77", "line two of it", "s3cret"} {
+			if strings.Contains(strings.ToLower(text), typed) {
+				t.Errorf("%q is in %s", typed, where)
+			}
+		}
+	}
+	if !strings.Contains(string(sent), pirn.TypedPlaceholder) {
+		t.Error("Claude wasn't told something was typed")
+	}
+	before := strings.Count(codes(t, b), "scroll") + strings.Count(codes(t, b), "input")
+	if err := kept.Scroll(10, 10, 0, 100); !errors.Is(err, pirn.ErrNotWaiting) {
+		t.Errorf("a scroll after hand back: %v", err)
+	}
+	if err := kept.Paste("late"); !errors.Is(err, pirn.ErrNotWaiting) {
+		t.Errorf("a paste after hand back: %v", err)
+	}
+	if n := strings.Count(codes(t, b), "scroll") + strings.Count(codes(t, b), "input"); n != before {
+		t.Error("the step still takes a scroll or a paste")
 	}
 }

@@ -3,9 +3,10 @@ package pirn
 // Take the wheel (roadmap 9.10). When an act step meets a sign-in, a
 // code, a CAPTCHA or a choice it can't make, Claude calls ask_person and
 // the step pauses, its budget too. While it is paused, and only then, a
-// person drives the browser from this machine: their clicks and keys go to
-// the container's Chromium as DevTools input events (reed's ClickJS and
-// KeyJS, run by Playwright MCP's own Playwright), and reed's hold lets
+// person drives the browser from this machine: their clicks and keys (and,
+// from 12.3, the mouse wheel and what they paste) go to the container's
+// Chromium as DevTools input events (reed's ClickJS, KeyJS, ScrollJS and
+// PasteJS, run by Playwright MCP's own Playwright), and reed's hold lets
 // what they send through, counted as sent by them. Their input never goes
 // through Temporal, a record or a log: the Wheels registry lives in the
 // worker's process, which the UI of heedle up shares. What they typed is
@@ -170,6 +171,44 @@ func (w *Wheel) Key(key string) error {
 		}
 		if v.After != nil && *v.After != "" {
 			w.cur = clip(*v.After, maxRun)
+		}
+	})
+}
+
+// Scroll is the person's turn of the mouse wheel over (x, y), by (dx, dy)
+// CSS pixels of the page (roadmap 12.3). It ends nothing they were typing.
+func (w *Wheel) Scroll(x, y, dx, dy int) error {
+	js, err := reed.ScrollJS(x, y, dx, dy)
+	if err != nil {
+		return err
+	}
+	return w.input(js, func(string) {})
+}
+
+// Paste is text the person pastes into the focused field (roadmap 12.3):
+// typed by them, so kept, in this process only, and hidden wherever it
+// would show later, as what they type is: the value the field holds
+// before and after, and the text itself, whole and line by line, in case
+// the field can't be read back or the page shows a line of it alone.
+func (w *Wheel) Paste(text string) error {
+	js, err := reed.PasteJS(text)
+	if err != nil {
+		return err
+	}
+	return w.input(js, func(answer string) {
+		var v struct{ Before, After *string }
+		if i := strings.IndexByte(answer, '{'); i >= 0 {
+			json.NewDecoder(strings.NewReader(answer[i:])).Decode(&v)
+		}
+		for _, t := range append([]string{text}, strings.Split(text, "\n")...) {
+			if t = strings.TrimSpace(t); t != "" && len(w.typed) < maxTyped {
+				w.typed = append(w.typed, clip(t, maxRun))
+			}
+		}
+		for _, f := range []*string{v.Before, v.After} {
+			if f != nil && *f != "" {
+				w.cur = clip(*f, maxRun)
+			}
 		}
 	})
 }
