@@ -698,3 +698,99 @@ func TestInv_HandBackWithAWord(t *testing.T) {
 		t.Fatalf("%v %s %+v", err, res.Ended, res.HandOvers)
 	}
 }
+
+// TestInv_PersonFinishesTheStep: "I've finished" ends the step as
+// finished by the person, whoever asked for the hand-over (Claude, the
+// person themselves, a rule) and wherever it came (in Claude's turn, as
+// Claude was ending, in a replay): Claude isn't asked again, nothing more
+// runs in the browser, the hold is closed as at any hand back, the record
+// says the step ended by the person's word and which hand-over ended it,
+// what they typed stays hidden, no script is kept, and the wheel takes
+// nothing more. (Roadmap 12.3.)
+func TestInv_PersonFinishesTheStep(t *testing.T) {
+	finish := func(w *pirn.Wheel) {
+		for _, k := range []string{"s", "3", "c", "r", "Tab"} {
+			w.Key(k)
+		}
+		if err := w.Finish(); err != nil {
+			t.Error(err)
+		}
+		for name, err := range map[string]error{"a key": w.Key("z"), "finishing twice": w.Finish(), "a word": w.HandBackWith("signed in"), "a paste": w.Paste("late")} {
+			if !errors.Is(err, pirn.ErrNotWaiting) {
+				t.Errorf("%s after finishing: %v", name, err)
+			}
+		}
+	}
+	check := func(t *testing.T, res pirn.ActResult, err error, b *fakeActBrowser, by, calls string) {
+		t.Helper()
+		if err != nil || res.Ended != pirn.EndedByYou || did(res) != calls || !strings.HasPrefix(res.Text, "Finished by you") || len(res.Script) != 0 {
+			t.Fatalf("%v %s: %s: %.80s", err, res.Ended, did(res), res.Text)
+		}
+		if n := len(res.HandOvers); n == 0 || res.HandOvers[n-1].By != by || res.HandOvers[n-1].Ended != pirn.HandOverFinished || res.HandOvers[n-1].Note != "" {
+			t.Errorf("hand-overs %+v", res.HandOvers)
+		}
+		got := roundTrip(t, res)
+		if out, _ := json.Marshal(got); strings.Contains(string(out), "s3cr") {
+			t.Errorf("what they typed is in the record")
+		}
+		if c := codes(t, b); !strings.Contains(c, "person-done") || strings.Contains(c, "browser_click") || strings.Contains(c, "release") {
+			t.Errorf("the browser ran: %s", c)
+		}
+	}
+	// Claude asked, with a click after it in the same turn: never run.
+	t.Run("when Claude asked", func(t *testing.T) {
+		api := newActAPI(t, actTurn("tool_use", navigate), actTurn("tool_use", askPerson, next), finished)
+		a, b := newAct(t, api)
+		driver(t, &a, finish)
+		res, err := a.Run(context.Background(), signUp)
+		check(t, res, err, b, pirn.ByClaude, "browser_navigate ask_person")
+		if len(api.reqs) != 2 || res.Turns != 2 {
+			t.Errorf("Claude was asked %d times", len(api.reqs))
+		}
+	})
+	t.Run("when they took the wheel", func(t *testing.T) {
+		api := newActAPI(t, actTurn("tool_use", navigate), actTurn("tool_use", next), finished)
+		a, b := newAct(t, api)
+		taker(t, &a, after(1), finish)
+		res, err := a.Run(context.Background(), signUp)
+		check(t, res, err, b, pirn.ByPerson, "browser_navigate hand_over browser_click!")
+		if len(api.reqs) != 2 {
+			t.Errorf("Claude was asked %d times", len(api.reqs))
+		}
+	})
+	t.Run("as Claude was ending", func(t *testing.T) {
+		api := newActAPI(t, actTurn("tool_use", navigate), actTurn("end_turn", `{"type":"text","text":"I can't go on.\nResult: stopped"}`), finished)
+		a, b := newAct(t, api)
+		taker(t, &a, after(1), finish)
+		res, err := a.Run(context.Background(), signUp)
+		check(t, res, err, b, pirn.ByPerson, "browser_navigate hand_over")
+		if len(api.reqs) != 2 {
+			t.Errorf("Claude was asked %d times", len(api.reqs))
+		}
+	})
+	t.Run("when a rule stopped it", func(t *testing.T) {
+		t.Setenv("FAKE_HUMAN_CHECK", "1")
+		api := newActAPI(t, actTurn("tool_use", navigate), finished)
+		a, b := newAct(t, api)
+		taker(t, &a, never, finish)
+		res, err := a.Run(context.Background(), signUp)
+		check(t, res, err, b, pirn.ByRule, "browser_navigate hand_over")
+		if len(api.reqs) != 1 {
+			t.Errorf("Claude was asked %d times", len(api.reqs))
+		}
+	})
+	t.Run("in a replay", func(t *testing.T) {
+		prev := recorded(t)
+		a, b := newAct(t, noClaude(t))
+		a.Script = from(prev, nil)
+		a.Confirm = func(context.Context, pirn.ActPending) (bool, error) { return true, nil }
+		taker(t, &a, after(1), finish)
+		res, err := a.Run(context.Background(), signUp)
+		if err != nil || res.Ended != pirn.EndedByYou || res.Turns != 0 || res.Replay == nil || res.Replay.HandedOver || res.Replay.Replayed != 1 || !strings.Contains(res.Replay.Why, "finished the step themselves") {
+			t.Fatalf("%v %s %+v", err, res.Ended, res.Replay)
+		}
+		if c := codes(t, b); strings.Contains(c, "browser_fill_form") || strings.Contains(c, "release") {
+			t.Errorf("the replay went on: %s", c)
+		}
+	})
+}

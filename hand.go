@@ -45,7 +45,41 @@ const (
 	HandOverBack    = "handed_back" // the person handed the browser back
 	HandOverNoOne   = "no_one_came" // no hand-back within ConfirmTimeout: the wheel closed by itself
 	HandOverStopped = "stopped"     // the step was stopped while it waited
+	// HandOverFinished: the person said they had finished the step
+	// themselves (Wheel.Finish), and it ended there (EndedByYou).
+	HandOverFinished = "finished"
 )
+
+// EndedByYou is how an act step ended (ActResult.Ended) when the person
+// driving it said they had finished it: Claude wasn't asked again.
+const EndedByYou = "finished_by_you"
+
+// finishedByYou is such a step's answer: heedle's words, for the steps
+// after it and the record.
+const finishedByYou = "Finished by you: you had this step's browser and said the task was done, so Claude wasn't asked again.\nResult: finished"
+
+// Finish ends the step as finished by the person driving it (roadmap
+// 12.3): the hold closes as at any hand back, what they typed stays
+// hidden, and the step ends there with what it did, without another turn
+// of Claude. No input runs after it returns.
+func (w *Wheel) Finish() error {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return ErrNotWaiting
+	}
+	w.finish, w.closed = true, true
+	w.mu.Unlock()
+	w.once.Do(func() { close(w.done) })
+	return nil
+}
+
+// finished says whether the person ended the step themselves.
+func (w *Wheel) finished() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.finish
+}
 
 // HandOver is one time a step's browser was handed to a person, as
 // recorded: who asked for it (and which rule, if a rule did), the reason
@@ -100,6 +134,12 @@ func (w *Wheel) HandBackWith(note string) error {
 		w.HandBack()
 		return nil
 	}
+	w.mu.Lock()
+	closed := w.closed
+	w.mu.Unlock()
+	if closed {
+		return ErrNotWaiting
+	}
 	if err := checkNote(note); err != nil {
 		return err
 	}
@@ -141,7 +181,7 @@ func (h HandOver) noted(told string) string {
 // format knows, each naming one of the record's calls.
 func validHandOvers(hs []HandOver, calls int) bool {
 	for _, h := range hs {
-		if (h.By != ByClaude && h.By != ByPerson && h.By != ByRule) || (h.Ended != HandOverBack && h.Ended != HandOverNoOne && h.Ended != HandOverStopped) || h.Call < 0 || h.Call >= calls {
+		if (h.By != ByClaude && h.By != ByPerson && h.By != ByRule) || (h.Ended != HandOverBack && h.Ended != HandOverNoOne && h.Ended != HandOverStopped && h.Ended != HandOverFinished) || h.Call < 0 || h.Call >= calls {
 			return false
 		}
 		// A word is left only at a hand back, and is bounded.
@@ -340,6 +380,8 @@ func (h HandOver) told(within time.Duration, snapshot func() string, sent []stri
 	switch {
 	case h.Ended == HandOverStopped:
 		return "The step was stopped while it waited for the person."
+	case h.Ended == HandOverFinished:
+		return "The person said they had finished the task themselves: the step ended here, and Claude wasn't asked again."
 	case h.By == ByRule && h.Ended == HandOverNoOne:
 		return fmt.Sprintf("This step stopped for the person by itself (%s), and no one took the wheel within %s. Stop and say what the person needs to do.", h.Reason, within)
 	case h.By == ByRule:

@@ -127,6 +127,7 @@ type Wheel struct {
 	once    sync.Once
 	check   func(string) error // the worker's check of a word for Claude
 	note    string             // the word they left at hand back
+	finish  bool               // they said they had finished the step themselves
 }
 
 // frameEvery is how old a frame may be before Frame takes a fresh one: a
@@ -379,6 +380,8 @@ wait:
 		h.Ended = HandOverStopped
 	case !handed:
 		h.Ended = HandOverNoOne
+	case w.finished():
+		h.Ended = HandOverFinished
 	default:
 		h.Ended, h.Note = HandOverBack, w.word()
 	}

@@ -443,8 +443,13 @@ func (a Act) Run(ctx context.Context, q ActQuestion) (ActResult, error) {
 			h.Call = len(res.Calls)
 			res.HandOvers = append(res.HandOvers, h)
 		}
+		if h.Ended == HandOverFinished {
+			// The person finished the step themselves (roadmap 12.3): it
+			// ends here, and Claude isn't asked again.
+			res.Ended, res.Text, res.StopReason = EndedByYou, finishedByYou, "finished_by_you"
+		}
 		o = red.text(o)
-		call.Output, call.IsError, call.URL = o, h.Ended != HandOverBack, red.text(currentURL(lctx, cs))
+		call.Output, call.IsError, call.URL = o, h.Ended != HandOverBack && h.Ended != HandOverFinished, red.text(currentURL(lctx, cs))
 		if call.URL != "" {
 			res.URL = call.URL
 		}
@@ -709,6 +714,9 @@ func (a Act) Run(ctx context.Context, q ActQuestion) (ActResult, error) {
 			// A person who asked for the wheel as Claude was ending gets it
 			// first, and Claude is asked again (roadmap 12.3).
 			if note := ""; turn < MaxTurns && lctx.Err() == nil && len(res.Calls) < MaxToolCalls && taken(false, &note) {
+				if res.Ended == EndedByYou {
+					break
+				}
 				msgs = append(msgs, anthropic.NewBetaUserMessage(anthropic.NewBetaTextBlock(note)))
 				continue
 			}
@@ -723,12 +731,15 @@ func (a Act) Run(ctx context.Context, q ActQuestion) (ActResult, error) {
 		var results []anthropic.BetaContentBlockParamUnion
 		cancelled := false
 		for _, b := range uses {
-			if cancelled { // nothing after a send the person didn't confirm
+			if cancelled || res.Ended == EndedByYou { // nothing after a send the person didn't confirm, or once they finished the step themselves
 				break
 			}
 			out, isErr, outcome := do(b, string(msg.StopReason), false, "")
 			cancelled = outcome == confirmEnd
 			results = append(results, anthropic.NewBetaToolResultBlock(b.ID, out, isErr))
+		}
+		if res.Ended == EndedByYou {
+			break
 		}
 		if cancelled {
 			res.Ended = EndedCancelled
@@ -1148,7 +1159,7 @@ func ParseAct(out string) (r ActResult, ok bool) {
 		return ActResult{}, false
 	}
 	switch r.Ended {
-	case EndedFinished, EndedStopped, EndedMaxCalls, EndedMaxTurns, EndedTimeout, EndedError, EndedCancelled:
+	case EndedFinished, EndedStopped, EndedMaxCalls, EndedMaxTurns, EndedTimeout, EndedError, EndedCancelled, EndedByYou:
 	default:
 		return ActResult{}, false
 	}
