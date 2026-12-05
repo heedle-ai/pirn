@@ -745,7 +745,7 @@ func TestInv_TheRecordSaysWhatWasTolerated(t *testing.T) {
 	if !reflect.DeepEqual(*res.Replay, want) || res.Ended != pirn.EndedFinished || res.Turns != 0 || res.InputTokens+res.OutputTokens != 0 {
 		t.Fatalf("the record: %+v, ended %s", res.Replay, res.Ended)
 	}
-	if !strings.HasPrefix(res.Text, "Replayed, without Claude, the 2 actions run r1 recorded. Since that run the page had changed, somewhere else than in the forms acted on: action 2 ran although "+changed+".\n\n") || strings.Contains(string(must(json.Marshal(res))), "Lovelace") {
+	if !strings.HasPrefix(res.Text, "Replayed, without Claude, the 2 actions run r1 recorded. Since that run the page had changed: action 2 ran although "+changed+".\n\n") || strings.Contains(string(must(json.Marshal(res))), "Lovelace") {
 		t.Errorf("the answer: %s", res.Text)
 	}
 	// A replay that hands over later, for another reason, tells Claude
@@ -773,7 +773,7 @@ func TestInv_TheRecordSaysWhatWasTolerated(t *testing.T) {
 	if rp := later.Replay; err != nil || rp.Replayed != 2 || rp.At != 3 || !rp.HandedOver || len(rp.Tolerated) != 1 || rp.Tolerated[0].At != 2 || !strings.Contains(rp.Why, "the replay didn't carry on") {
 		t.Fatalf("%v %+v", err, later.Replay)
 	}
-	if told := toldClaude(api); !strings.Contains(told, "Some of that was done on a page that differed from the recorded one, the action's own form being the one recorded: action 2 ran although it no longer has") {
+	if told := toldClaude(api); !strings.Contains(told, "Some of that was done on a page that differed from the recorded one (each action's own form was the one recorded, but for a name found again): action 2 ran although it no longer has") {
 		t.Errorf("Claude was told: %s", told)
 	}
 	// What no tolerant replay can have done isn't a record of one.

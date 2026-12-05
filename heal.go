@@ -572,7 +572,7 @@ func (t *tolerance) note() string {
 	if !t.on || t.said || len(t.rp.Tolerated) == 0 {
 		return ""
 	}
-	return "Some of that was done on a page that differed from the recorded one, the action's own form being the one recorded: " + clip(t.summary(), 2*MaxChanged) + ".\n"
+	return "Some of that was done on a page that differed from the recorded one (each action's own form was the one recorded, but for a name found again): " + clip(t.summary(), 2*MaxChanged) + ".\n"
 }
 
 // told is what a replay that did the whole script says of the pages that
@@ -581,7 +581,7 @@ func (t *tolerance) told() string {
 	if !t.on || len(t.rp.Tolerated) == 0 {
 		return ""
 	}
-	return " Since that run the page had changed, somewhere else than in the forms acted on: " + clip(t.summary(), 2*MaxChanged) + "."
+	return " Since that run the page had changed: " + clip(t.summary(), 2*MaxChanged) + "."
 }
 
 // validTolerated says whether what a replay's record says it tolerated is
