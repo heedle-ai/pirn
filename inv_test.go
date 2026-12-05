@@ -62,6 +62,7 @@ func TestInv_OnlyTheSDKTalksToClaude(t *testing.T) {
 				"replay.go":    {"github.com/modelcontextprotocol/go-sdk/mcp"},                                        // reading the page a replay checks (roadmap 9.9)
 				"wheel.go":     {"github.com/modelcontextprotocol/go-sdk/mcp", "crypto/rand", "sync", "unicode/utf8"}, // a person drives (roadmap 9.10)
 				"meter.go":     {"sync"},                                                                              // calls noted from concurrent requests (roadmap 10.4.1)
+				"hand.go":      {"crypto/rand"},                                                                       // a running step's ID, for a person to ask its wheel by (roadmap 12.3)
 			}
 			if !allowed[p] && !slices.Contains(except[f], p) {
 				bad = append(bad, f+": "+p)

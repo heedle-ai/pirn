@@ -432,6 +432,12 @@ func (a Act) replay(ctx, lctx context.Context, cs *mcp.ClientSession, q ActQuest
 			rp.At, rp.Why = i+1, "a send there wasn't confirmed, so nothing more was done"
 			res.Ended, res.Text = EndedCancelled, out
 			return "", true
+		case outcome == personTook:
+			// The person took the wheel before this action (roadmap 12.3):
+			// what they did is in no script, so Claude carries on, told what
+			// do says of it (data already).
+			note, _ := stop(i, "the person took the wheel there, and a person acted in this browser", "")
+			return note + out + "\n", false
 		case isErr:
 			return stop(i, "the browser answered: "+clip(out, 300), "")
 		}

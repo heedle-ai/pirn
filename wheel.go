@@ -12,7 +12,8 @@ package pirn
 // hidden as TypedPlaceholder wherever it would show afterwards (page
 // outlines, Claude's prompts, the record), and every frame masks password
 // fields and the fields they typed into. Hand back gives Claude a fresh
-// page outline and a note that a person acted.
+// page outline and a note that a person acted. A person may also take the
+// wheel themselves (roadmap 12.3, hand.go): the same hand-over from there.
 
 import (
 	"context"
@@ -47,25 +48,31 @@ const (
 
 // ActAskPersonRule is added to every act step's system prompt.
 const ActAskPersonRule = `
-- If you meet a sign-in, a code, a CAPTCHA, a check that you're human, or a choice the task and inputs don't make for you, call ask_person with the reason, in one sentence: the person takes over this browser and hands it back. Never try to get around a CAPTCHA or bot check yourself. After they hand back, read the page again before acting; you won't see what they typed.`
+- If you meet a sign-in, a code, a CAPTCHA, a check that you're human, or a choice the task and inputs don't make for you, call ask_person with the reason, in one sentence: the person takes over this browser and hands it back. Never try to get around a CAPTCHA or bot check yourself. After they hand back, read the page again before acting; you won't see what they typed. The person may also take the wheel themselves at any moment: an action of yours then comes back not run, with a note that a person acted; read the page again and carry on from where they left it.`
 
 // ActWheel is a step waiting for a person to take the wheel: its ID
-// (random), its node, Claude's reason, and the page.
+// (random), its node, Claude's reason, and the page. By says who asked for
+// it (roadmap 12.3): ByClaude, or nothing in a beat from before 12.3, is
+// Claude; ByPerson is the person themselves, and Reason is then
+// TakenReason.
 type ActWheel struct {
 	ID     string `json:"id"`
 	Node   string `json:"node,omitempty"`
 	Reason string `json:"reason"`
 	URL    string `json:"url"`
+	By     string `json:"by,omitempty"`
 }
 
 // ErrNotWaiting: no step is waiting for a person with that ID here.
 var ErrNotWaiting = errors.New("pirn: no step is waiting for you there")
 
-// Wheels are the act steps of this process waiting for a person: give the
-// same one to the worker's Act and the UI that drives them.
+// Wheels are the act steps of this process waiting for a person, and
+// those running, whose wheel a person may ask for (Take, roadmap 12.3):
+// give the same one to the worker's Act and the UI that drives them.
 type Wheels struct {
-	mu sync.Mutex
-	m  map[string]*Wheel
+	mu    sync.Mutex
+	m     map[string]*Wheel
+	steps map[string]*taking // the running steps, by the ID their beats carry
 }
 
 // Wheel is the step waiting with that ID, if one is, now.
@@ -247,30 +254,38 @@ func (w *Wheel) close() []string {
 	return w.typed
 }
 
-// takeWheel hands the browser to a person (Claude's ask_person call): it
-// opens reed's hold for them, waits, its budget standing still, for them
-// to hand back, at most ConfirmTimeout, and then closes the hold. It
-// returns what Claude is told (a fresh outline and that a person acted),
-// whether that's an error, the call as recorded, what they typed (to
-// hide), and what they sent.
-func (a Act) takeWheel(ctx context.Context, bud *budget, cs *mcp.ClientSession, hide func(string) string, reason string, n *int, q ActQuestion, res *ActResult, frame *reed.Frame, beat func(), details int) (out string, isErr bool, typed, sent []string) {
+// takeWheel hands the browser to a person, for the hand-over h: Claude's
+// ask_person call, or the person's own request (roadmap 12.3). It opens
+// reed's hold for them, waits, its budget standing still, for them to hand
+// back, at most ConfirmTimeout, and then closes the hold. It says in
+// h.Ended how it ended; if the wheel never opened, h.Ended stays empty and
+// refused says why. It also returns what they typed (to hide) and what
+// they sent. n counts the hand-overs the step asked for, t.Left those the
+// person may still take.
+func (a Act) takeWheel(ctx context.Context, bud *budget, cs *mcp.ClientSession, hide func(string) string, h *HandOver, n *int, t *taking, q ActQuestion, res *ActResult, frame *reed.Frame, beat func(), details int) (refused string, typed, sent []string) {
 	switch {
-	case reason == "":
-		return "Not asked: say, in one sentence, why you need the person.", true, nil, nil
+	case h.By == ByClaude && h.Reason == "":
+		return "Not asked: say, in one sentence, why you need the person.", nil, nil
 	case a.Wheels == nil:
-		return "No one can take the wheel here: stop, and say what the person needs to do.", true, nil, nil
-	case *n >= MaxHandOvers:
-		return fmt.Sprintf("Not asked: this step may hand the browser to a person at most %d times. Stop and say why.", MaxHandOvers), true, nil, nil
+		return "No one can take the wheel here: stop, and say what the person needs to do.", nil, nil
+	case h.By != ByPerson && *n >= MaxHandOvers:
+		return fmt.Sprintf("Not asked: this step may hand the browser to a person at most %d times. Stop and say why.", MaxHandOvers), nil, nil
 	case !runHold(ctx, cs, reed.PersonJS, "yours"):
-		return "Not asked: no page is open yet. Open the start page first.", true, nil, nil
+		return "Not asked: no page is open yet. Open the start page first.", nil, nil
 	}
-	*n++
 	var id [16]byte
 	rand.Read(id[:])
 	// The page's URL is hidden as the record's are: it is heartbeated, and
 	// may carry what the person typed the time before (review 52).
-	w := &Wheel{ActWheel: ActWheel{ID: hex.EncodeToString(id[:]), Node: q.Node, Reason: reason, URL: hide(currentURL(ctx, cs))},
+	w := &Wheel{ActWheel: ActWheel{ID: hex.EncodeToString(id[:]), Node: q.Node, Reason: h.Reason, URL: hide(currentURL(ctx, cs)), By: h.By},
 		ctx: ctx, cs: cs, details: details, hide: hide, done: make(chan struct{})}
+	if !t.open(&w.ActWheel) {
+		return fmt.Sprintf("Not taken: a person may take this step's wheel at most %d times.", MaxTakes), nil, nil
+	}
+	defer t.shut()
+	if h.By != ByPerson {
+		*n++
+	}
 	if f, ok := screenshot(ctx, cs, w.URL, details); ok {
 		w.frame, w.frameAt, *frame = f, time.Now(), f
 	}
@@ -280,11 +295,7 @@ func (a Act) takeWheel(ctx context.Context, bud *budget, cs *mcp.ClientSession, 
 	bud.pause()
 	defer bud.resume()
 	beat()
-	within := ConfirmTimeout
-	if a.ConfirmWithin > 0 {
-		within = a.ConfirmWithin
-	}
-	wctx, cancel := context.WithTimeout(ctx, within)
+	wctx, cancel := context.WithTimeout(ctx, a.confirmWithin())
 	defer cancel()
 	handed := false
 	tick := newTicker()
@@ -317,11 +328,22 @@ wait:
 	}
 	switch {
 	case ctx.Err() != nil:
-		return "The step was stopped while it waited for the person.", true, typed, sent
+		h.Ended = HandOverStopped
 	case !handed:
-		return fmt.Sprintf("No one took the wheel within %s. Stop and say what the person needs to do.", within), true, typed, sent
+		h.Ended = HandOverNoOne
+	default:
+		h.Ended = HandOverBack
 	}
-	return "", false, typed, sent
+	return "", typed, sent
+}
+
+// confirmWithin is how long a step waits for a person, to confirm a send
+// or to hand the browser back.
+func (a Act) confirmWithin() time.Duration {
+	if a.ConfirmWithin > 0 {
+		return a.ConfirmWithin
+	}
+	return ConfirmTimeout
 }
 
 func newTicker() *time.Ticker { return time.NewTicker(10 * time.Second) }
@@ -398,8 +420,15 @@ func pageSnapshot(ctx context.Context, cs *mcp.ClientSession) string {
 // handedBack is what Claude is told when the person hands back: that a
 // person acted, what they sent, and the page now.
 func handedBack(snapshot string, sent []string) string {
+	return personActed("The person took the wheel and handed it back: a person acted in this browser.", snapshot, sent)
+}
+
+// personActed is what Claude is told after a person had the browser: first
+// (heedle's own words: who asked and how it ended), that what they typed
+// isn't shown, then what they sent and the page now, as data.
+func personActed(first, snapshot string, sent []string) string {
 	var b strings.Builder
-	b.WriteString("The person took the wheel and handed it back: a person acted in this browser. What they typed isn't shown to you; it reads " + TypedPlaceholder + ".\n")
+	b.WriteString(first + " What they typed isn't shown to you; it reads " + TypedPlaceholder + ".\n")
 	if len(sent) > 0 || snapshot != "" {
 		// What they sent is the page's URLs: data, inside the block too
 		// (review 52).
