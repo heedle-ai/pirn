@@ -31,7 +31,7 @@ const (
 	TakenReason = "You took the wheel."
 )
 
-// Who asked for a hand-over.
+// Who asked for a hand-over: ByClaude, ByPerson, or ByRule (rules.go).
 const (
 	ByClaude = "claude" // Claude called ask_person
 	ByPerson = "person" // the person took the wheel themselves
@@ -45,10 +45,11 @@ const (
 )
 
 // HandOver is one time a step's browser was handed to a person, as
-// recorded: who asked for it, the reason given, which of the step's calls
-// it is, and how it ended.
+// recorded: who asked for it (and which rule, if a rule did), the reason
+// given, which of the step's calls it is, and how it ended.
 type HandOver struct {
 	By     string `json:"by"`
+	Rule   string `json:"rule,omitempty"`
 	Reason string `json:"reason"`
 	Call   int    `json:"call"` // its index in Calls
 	Ended  string `json:"ended"`
@@ -58,7 +59,11 @@ type HandOver struct {
 // format knows, each naming one of the record's calls.
 func validHandOvers(hs []HandOver, calls int) bool {
 	for _, h := range hs {
-		if (h.By != ByClaude && h.By != ByPerson) || (h.Ended != HandOverBack && h.Ended != HandOverNoOne && h.Ended != HandOverStopped) || h.Call < 0 || h.Call >= calls {
+		if (h.By != ByClaude && h.By != ByPerson && h.By != ByRule) || (h.Ended != HandOverBack && h.Ended != HandOverNoOne && h.Ended != HandOverStopped) || h.Call < 0 || h.Call >= calls {
+			return false
+		}
+		// A rule's names the rule, one this format knows; no other does.
+		if _, known := RuleReasons[h.Rule]; (h.By == ByRule) != known || (h.By != ByRule && h.Rule != "") {
 			return false
 		}
 	}
@@ -249,6 +254,10 @@ func (h HandOver) told(within time.Duration, snapshot func() string, sent []stri
 	switch {
 	case h.Ended == HandOverStopped:
 		return "The step was stopped while it waited for the person."
+	case h.By == ByRule && h.Ended == HandOverNoOne:
+		return fmt.Sprintf("This step stopped for the person by itself (%s), and no one took the wheel within %s. Stop and say what the person needs to do.", h.Reason, within)
+	case h.By == ByRule:
+		return personActed(fmt.Sprintf("This step stopped for the person by itself (%s), and they handed the browser back: a person acted in it.", h.Reason), snapshot(), sent)
 	case h.By == ByPerson && h.Ended == HandOverNoOne:
 		return personActed(fmt.Sprintf("The person took the wheel themselves and didn't hand it back within %s, so the browser is yours again: a person may have acted in it.", within), snapshot(), sent)
 	case h.By == ByPerson:

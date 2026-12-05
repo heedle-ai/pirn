@@ -505,7 +505,7 @@ func TestInv_TakeStopsAReplay(t *testing.T) {
 		t.Fatalf("%v %s %+v", err, res.Ended, *seen)
 	}
 	rp := res.Replay
-	if rp == nil || !rp.HandedOver || rp.Replayed != 1 || rp.At != 2 || !strings.Contains(rp.Why, "the person took the wheel there") {
+	if rp == nil || !rp.HandedOver || rp.Replayed != 1 || rp.At != 2 || !strings.Contains(rp.Why, "a person had the wheel there") {
 		t.Fatalf("replay %+v", rp)
 	}
 	if len(res.Script) != 0 || len(res.HandOvers) != 1 || res.HandOvers[0].By != pirn.ByPerson {
@@ -516,7 +516,7 @@ func TestInv_TakeStopsAReplay(t *testing.T) {
 		t.Errorf("the replay went on after the person took the wheel: %s", c)
 	}
 	first, _ := json.Marshal(api.reqs[0])
-	for _, want := range []string{"It stopped before action 2 of 4, because the person took the wheel there", "took the wheel themselves, and handed it back", "The page now:"} {
+	for _, want := range []string{"It stopped before action 2 of 4, because a person had the wheel there", "took the wheel themselves, and handed it back", "The page now:"} {
 		if !strings.Contains(string(first), want) {
 			t.Errorf("Claude wasn't told %q: %s", want, first)
 		}
