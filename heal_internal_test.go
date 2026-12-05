@@ -29,6 +29,7 @@ func TestInv_ReplaySaysWhereThePageReallyDiffers(t *testing.T) {
 		"gone":    {strings.Replace(page, "- textbox \"Email\"\n", "", 1), `it no longer has "- textbox \"Email\""`},
 		"changed": {strings.Replace(page, "Contact us", "Contact our team", 1), `"- heading \"Contact us\"" is now "- heading \"Contact our team\""`},
 		"two":     {"- banner\n" + strings.Replace(page, "\"Send\"", "\"Send it\"", 1), `it now has "- banner"; "- button \"Send\"" is now "- button \"Send it\""`},
+		"more":    {strings.Replace(page, "- heading \"Contact us\"", "- banner\n- heading \"Contact\"", 1), `it no longer has "- heading \"Contact us\""; it now has "- banner"; it now has "- heading \"Contact\""`},
 		"indent":  {strings.Replace(page, "- textbox \"Name\"", "  - textbox \"Name\"", 1), `"- textbox \"Name\"" is nested differently`},
 	} {
 		if got := difference(page, c.now); got != c.want {
@@ -434,5 +435,35 @@ func TestInv_ATwinElsewhereIsNeverTakenForTheRecordedOne(t *testing.T) {
 	twin := strings.Replace(page, "  - heading", "  - generic [ref=e7]:\n    - textbox \"Email\" [ref=e8]\n  - heading", 1)
 	if _, _, why := tol.fit(st, twin); !strings.Contains(why, "isn't where it was in its form") {
 		t.Errorf("a twin elsewhere: %q", why)
+	}
+}
+
+// TestInv_OneActionFindsOneElementAgain: an action on several elements
+// finds at most one of them again. Two gone at once, in one form or in
+// two, is more than a name changing: the step doesn't fit, though each
+// alone would be found. So a replay's record of an action never holds
+// more than one element found again. (Roadmap 12.2: inside MaxResult.)
+func TestInv_OneActionFindsOneElementAgain(t *testing.T) {
+	page := `- generic [ref=e1]:
+  - generic [ref=e2]:
+    - textbox "Email" [ref=e3]
+    - button "Join" [ref=e4]
+  - generic [ref=e5]:
+    - textbox "Phone" [ref=e6]
+    - button "Call me" [ref=e7]`
+	red := newRedactor(nil)
+	email, _ := locatorOf(page, "e3", red)
+	phone, _ := locatorOf(page, "e6", red)
+	st := near(ScriptStep{Tool: "browser_fill_form", Targets: []Locator{email, phone}}, []byte(`{"fields":[{"target":"e3"},{"target":"e6"}]}`), page, red)
+	if len(st.Regions) != 2 || len(st.Places) != 2 {
+		t.Fatalf("recorded as %+v %+v", st.Regions, st.Places)
+	}
+	tol := &tolerance{on: true, red: red}
+	one := strings.Replace(page, `"Email"`, `"E-mail"`, 1)
+	if targets, found, why := tol.fit(st, one); why != "" || len(found) != 1 || targets[0].Name != "E-mail" || targets[1] != phone {
+		t.Errorf("one renamed: %v %+v %q", targets, found, why)
+	}
+	if _, found, why := tol.fit(st, strings.Replace(one, `"Phone"`, `"Phone:"`, 1)); !strings.Contains(why, "2 of its elements are gone") || found != nil {
+		t.Errorf("two renamed: %+v %q", found, why)
 	}
 }

@@ -61,6 +61,9 @@ const (
 	// on.
 	MaxRefindName = 128
 	MaxRefindRole = 512
+	// MaxChanged bounds what the record keeps of where a page differed for
+	// one action a tolerant replay did on it.
+	MaxChanged = 1 << 10
 )
 
 // difference says where page differs from want, the outline a script step
@@ -115,7 +118,7 @@ func edits(want, page string) (string, error) {
 			continue
 		}
 		// One run of changed lines: what went, then what came (Diff's
-		// order), read as line for line where both happened.
+		// order), read as line for line where as many came as went.
 		var gone, came []string
 		j := i
 		for ; j < len(edits) && edits[j].Op != sley.Keep; j++ {
@@ -129,16 +132,21 @@ func edits(want, page string) (string, error) {
 		if cut && j == len(edits) {
 			break // it reaches the cut
 		}
-		for k := 0; k < len(gone) || k < len(came); k++ {
+		if len(gone) != len(came) {
+			// Not line for line: what went, then what came.
+			for _, g := range gone {
+				say("it no longer has " + show(g))
+			}
+			gone = nil
+		}
+		for k, c := range came {
 			switch {
-			case k < len(gone) && k < len(came) && strings.TrimSpace(gone[k]) == strings.TrimSpace(came[k]):
-				say(show(gone[k]) + " is nested differently")
-			case k < len(gone) && k < len(came):
-				say(show(gone[k]) + " is now " + show(came[k]))
+			case k < len(gone) && strings.TrimSpace(gone[k]) == strings.TrimSpace(c):
+				say(show(c) + " is nested differently")
 			case k < len(gone):
-				say("it no longer has " + show(gone[k]))
+				say(show(gone[k]) + " is now " + show(c))
 			default:
-				say("it now has " + show(came[k]))
+				say("it now has " + show(c))
 			}
 		}
 	}
@@ -458,15 +466,25 @@ func secretive(ctx context.Context, cs *mcp.ClientSession, snap string) bool {
 type tolerance struct {
 	on      bool
 	script  []ScriptStep
+	rp      *ActReplay // its Tolerated is the record of what ran on a page that differed
 	red     redactor
-	let     int  // actions that ran on a page that differed
-	found   int  // elements found again under a new name, in those actions
-	pending bool // the action about to run is one of them
-	finding int  // and how many elements it found again
+	pending *Tolerated // the action about to run, if it is one of them
+	said    bool       // the reason it handed over already says what it tolerated
 }
 
-func newTolerance(q ActQuestion, script []ScriptStep, red redactor) *tolerance {
-	return &tolerance{on: tolerant(q), script: script, red: red}
+func newTolerance(q ActQuestion, script []ScriptStep, rp *ActReplay, red redactor) *tolerance {
+	return &tolerance{on: tolerant(q), script: script, rp: rp, red: red}
+}
+
+// Tolerated is one action a tolerant replay did although the page
+// differed from the recorded one: which action (from 1), where the page
+// differed (the first lines of the edit script, at most MaxChanged; never
+// in the action's own form, which was the one recorded but for a name
+// found again), and each element it found again under a new name.
+type Tolerated struct {
+	At      int       `json:"at"`
+	Changed string    `json:"changed"`
+	Refound []Refound `json:"refound,omitempty"`
 }
 
 // step is what a replay does with step i of its script, st, on the page
@@ -477,16 +495,13 @@ func newTolerance(q ActQuestion, script []ScriptStep, red redactor) *tolerance {
 // this page (its outline's SHA-256 is this page's), so the replay's own
 // check passes; one that may not comes back with the reason.
 func (t *tolerance) step(ctx context.Context, cs *mcp.ClientSession, i int, st ScriptStep, snap, outline string) (ScriptStep, string) {
-	t.pending = false
+	t.pending = nil
 	if !t.on {
 		return st, ""
 	}
-	if st.Tool == ConfirmTool && t.let > 0 {
-		what := plural(t.let, "action") + " on a page that differed"
-		if t.found > 0 {
-			what += ", " + plural(t.found, "element") + " found again under a new name"
-		}
-		return st, "the page changed since the recorded run (" + what + "), and a replay never sends over a change: read the page and tell the person afresh what will be sent"
+	if st.Tool == ConfirmTool && len(t.rp.Tolerated) > 0 {
+		t.said = true
+		return st, "the page changed since the recorded run, and a replay never sends over a change: read the page and tell the person afresh what will be sent (" + t.summary() + ")"
 	}
 	if sha(outline) == st.OutlineSHA {
 		return st, ""
@@ -496,6 +511,7 @@ func (t *tolerance) step(ctx context.Context, cs *mcp.ClientSession, i int, st S
 	if tooBig != nil {
 		differs = firstDifference(st.Outline, outline)
 	}
+	changed := differs
 	if _, err := st.block(snap, i, t.red); err != nil {
 		differs = err.Error() + " (" + differs + ")"
 	}
@@ -522,15 +538,77 @@ func (t *tolerance) step(ctx context.Context, cs *mcp.ClientSession, i int, st S
 		return no("the page has, or may have, a field for a password, a code or a card, and nothing is taken on trust beside one")
 	}
 	st.Targets, st.OutlineSHA = targets, sha(outline)
-	t.pending, t.finding = true, len(found)
+	t.pending = &Tolerated{At: i + 1, Changed: clip(changed, MaxChanged), Refound: found}
 	return st, ""
 }
 
-// ran notes that the step the last call of step answered did run.
+// ran notes that the step the last call of step answered did run: if the
+// page differed, the record says so.
 func (t *tolerance) ran() {
-	if t.pending {
-		t.let, t.found, t.pending = t.let+1, t.found+t.finding, false
+	if t.pending != nil {
+		t.rp.Tolerated, t.pending = append(t.rp.Tolerated, *t.pending), nil
 	}
+}
+
+// summary is what the replay did on pages that differed, in a line: each
+// action, where the page differed, and each element found again, from,
+// to and how close.
+func (t *tolerance) summary() string {
+	var said []string
+	for _, tol := range t.rp.Tolerated {
+		s := fmt.Sprintf("action %d ran although %s", tol.At, tol.Changed)
+		for _, f := range tol.Refound {
+			s += fmt.Sprintf(", on %s for %s, %s apart", f.To, f.From, plural(f.Edits, "edit"))
+		}
+		said = append(said, s)
+	}
+	return strings.Join(said, "; ")
+}
+
+// note is what Claude is told, when the replay hands over, of the actions
+// already done on a page that differed: it didn't choose them, and an
+// element found again by its name is worth a look.
+func (t *tolerance) note() string {
+	if !t.on || t.said || len(t.rp.Tolerated) == 0 {
+		return ""
+	}
+	return "Some of that was done on a page that differed from the recorded one, the action's own form being the one recorded: " + clip(t.summary(), 2*MaxChanged) + ".\n"
+}
+
+// told is what a replay that did the whole script says of the pages that
+// differed, for the step's answer: the run page shows it.
+func (t *tolerance) told() string {
+	if !t.on || len(t.rp.Tolerated) == 0 {
+		return ""
+	}
+	return " Since that run the page had changed, somewhere else than in the forms acted on: " + clip(t.summary(), 2*MaxChanged) + "."
+}
+
+// validTolerated says whether what a replay's record says it tolerated is
+// something a tolerant replay can have done: actions of its script, in
+// order, no more than it replayed, each saying where the page differed
+// within MaxChanged; at most one element found again in an action, which
+// keeps its role, its names at most RefindEdits apart.
+func validTolerated(r *ActReplay) bool {
+	if r == nil {
+		return true
+	}
+	last := 0
+	for _, tol := range r.Tolerated {
+		if tol.At <= last || tol.At > r.Steps || tol.Changed == "" || len(tol.Changed) > MaxChanged {
+			return false
+		}
+		last = tol.At
+		if len(tol.Refound) > 1 {
+			return false
+		}
+		for _, f := range tol.Refound {
+			if f.From.Role == "" || f.From.Role != f.To.Role || f.From.Nth < 0 || f.To.Nth < 0 || f.Edits < 0 || f.Edits > RefindEdits {
+				return false
+			}
+		}
+	}
+	return len(r.Tolerated) <= r.Replayed
 }
 
 // Refound is an element a tolerant replay found again under a new name:
@@ -546,9 +624,9 @@ type Refound struct {
 // they are found there, those found again under a new name, or why the
 // step doesn't fit the page. A step fits when every element is found by
 // role and name, on the same line of a form or region that is, line for
-// line, the one recorded; or when one element of a form is gone and
-// exactly one element can be taken for it (refind), the form otherwise
-// the one recorded.
+// line, the one recorded; or when one of its elements, no more, is gone
+// and exactly one element can be taken for it (refind), its form
+// otherwise the one recorded.
 func (t *tolerance) fit(st ScriptStep, snap string) (targets []Locator, found []Refound, why string) {
 	lines := strings.Split(snap, "\n")
 	targets = append([]Locator(nil), st.Targets...)
@@ -583,10 +661,16 @@ func (t *tolerance) fit(st ScriptStep, snap string) (targets []Locator, found []
 		}
 		now[p.Region], taken[ref] = b, true
 	}
+	missing := 0
+	for _, g := range gone {
+		missing += len(g)
+	}
 	for r, want := range st.Regions {
 		switch b := now[r]; {
-		case len(gone[r]) > 1:
-			return nil, nil, fmt.Sprintf("%d of its elements are gone from one form, %s among them", len(gone[r]), st.Targets[gone[r][0]])
+		case missing > 1 && len(gone[r]) > 0:
+			// One action finds at most one element again: two renamed at
+			// once is more than a name changing.
+			return nil, nil, fmt.Sprintf("%d of its elements are gone, %s among them", missing, st.Targets[gone[r][0]])
 		case b != nil && b.moved && len(gone[r]) == 1:
 			return nil, nil, fmt.Sprintf("%s isn't where it was in its form", b.by)
 		case len(gone[r]) == 1:

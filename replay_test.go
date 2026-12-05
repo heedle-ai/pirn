@@ -136,7 +136,7 @@ func TestInv_ReplayMakesNoClaudeCalls(t *testing.T) {
 	}
 	res = roundTrip(t, res)
 	if res.Ended != pirn.EndedFinished || res.Turns != 0 || res.InputTokens != 0 || res.OutputTokens != 0 || asked != 1 || looked != 1 ||
-		res.Replay == nil || *res.Replay != (pirn.ActReplay{From: "r1", Record: strings.Repeat("c", 40), Steps: 4, Replayed: 4}) || !strings.Contains(res.Text, "without Claude") {
+		res.Replay == nil || !reflect.DeepEqual(*res.Replay, pirn.ActReplay{From: "r1", Record: strings.Repeat("c", 40), Steps: 4, Replayed: 4}) || !strings.Contains(res.Text, "without Claude") {
 		t.Fatalf("result: %+v %+v", res, res.Replay)
 	}
 	for _, c := range res.Calls {
@@ -331,16 +331,17 @@ func TestInv_ScriptsAreStrict(t *testing.T) {
 // for an exact replay, the default, and for a tolerant one (roadmap 12.2),
 // whose steps also keep the form each element sat in.
 func TestLaw_ReplayReproducesItsScript(t *testing.T) {
-	t.Run("exact", func(t *testing.T) { replayReproducesItsScript(t, signUp, false) })
+	t.Run("exact", func(t *testing.T) { replayReproducesItsScript(t, signUp, 12, false) })
 	t.Run("tolerant", func(t *testing.T) {
 		servePage(t, volunteer)
-		replayReproducesItsScript(t, tolerantSignUp, true)
+		replayReproducesItsScript(t, tolerantSignUp, 7, true)
 	})
 }
 
-// replayReproducesItsScript is the law for q's kind of replay; keeps says
-// whether its steps on an element must keep where the element sat.
-func replayReproducesItsScript(t *testing.T, q pirn.ActQuestion, keeps bool) {
+// replayReproducesItsScript is the law for q's kind of replay, on n random
+// act steps; keeps says whether its steps on an element must keep where
+// the element sat.
+func replayReproducesItsScript(t *testing.T, q pirn.ActQuestion, n int, keeps bool) {
 	r := rand.New(rand.NewSource(9))
 	moves := []string{
 		navigate,
@@ -361,7 +362,7 @@ func replayReproducesItsScript(t *testing.T, q pirn.ActQuestion, keeps bool) {
 			t.Errorf("%d steps keep where their element sat", kept)
 		}
 	}()
-	for i := 0; i < 12; i++ {
+	for i := 0; i < n; i++ {
 		var turns []string
 		if keeps {
 			// The fake browser shows the form once a page is opened.

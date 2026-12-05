@@ -85,6 +85,9 @@ type ActReplay struct {
 	HandedOver bool   `json:"handedOver,omitempty"`
 	At         int    `json:"at,omitempty"`
 	Why        string `json:"why,omitempty"`
+	// Tolerated are the actions a tolerant replay did although the page
+	// differed from the recorded one, in order (roadmap 12.2, heal.go).
+	Tolerated []Tolerated `json:"tolerated,omitempty"`
 }
 
 // ActScript is an earlier run's record of this step, as Act.Script finds
@@ -379,7 +382,7 @@ func (a Act) replay(ctx, lctx context.Context, cs *mcp.ClientSession, q ActQuest
 		rp.HandedOver, rp.At, rp.Why = true, 1, why
 		return "", false
 	}
-	tol := newTolerance(q, prev.Result.Script, red) // :replay "tolerant" (heal.go, roadmap 12.2)
+	tol := newTolerance(q, prev.Result.Script, rp, red) // :replay "tolerant" (heal.go, roadmap 12.2)
 	var did []string
 	stop := func(i int, why, snap string) (string, bool) {
 		rp.HandedOver, rp.At, rp.Why = true, i+1, clip(why, 1024)
@@ -393,6 +396,7 @@ func (a Act) replay(ctx, lctx context.Context, cs *mcp.ClientSession, q ActQuest
 				fmt.Fprintf(&b, "%d. %s\n", n+1, pageText(d))
 			}
 		}
+		b.WriteString(pageText(tol.note()))
 		if snap != "" {
 			fmt.Fprintf(&b, "The page now:\n<page>\n%s\n</page>\n", pageText(red.text(snap)))
 		}
@@ -456,7 +460,7 @@ func (a Act) replay(ctx, lctx context.Context, cs *mcp.ClientSession, q ActQuest
 		did = append(did, red.text(st.String()))
 	}
 	res.Ended = EndedFinished
-	res.Text = clip(fmt.Sprintf("Replayed, without Claude, the %d actions run %s recorded.\n\n%s", rp.Steps, prev.Run, prev.Result.Text), RecordedOutput)
+	res.Text = clip(fmt.Sprintf("Replayed, without Claude, the %d actions run %s recorded.%s\n\n%s", rp.Steps, prev.Run, tol.told(), prev.Result.Text), RecordedOutput)
 	return "", true
 }
 

@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/heedle-ai/pirn"
@@ -94,8 +95,18 @@ func servePage(t *testing.T, snapshot string) func(string) {
 }
 
 // recordedAs is a first run, by Claude, of q: open, read, fill, ask, send.
+// The same question on the same page is run once for all these tests,
+// and each gets its own copy of the record.
 func recordedAs(t *testing.T, q pirn.ActQuestion) pirn.ActResult {
 	t.Helper()
+	page, _ := os.ReadFile(os.Getenv("FAKE_PAGE"))
+	key := string(must(json.Marshal(q))) + "\x00" + string(page)
+	firstRuns.Lock()
+	defer firstRuns.Unlock()
+	if out, ok := firstRuns.of[key]; ok {
+		res, _ := pirn.ParseAct(out)
+		return res
+	}
 	api := newActAPI(t, actTurn("tool_use", navigate), actTurn("tool_use", look), actTurn("tool_use", fillName), actTurn("tool_use", askToSend), actTurn("tool_use", next), finished)
 	a, _ := newAct(t, api)
 	a.Confirm = func(context.Context, pirn.ActPending) (bool, error) { return true, nil }
@@ -103,8 +114,14 @@ func recordedAs(t *testing.T, q pirn.ActQuestion) pirn.ActResult {
 	if err != nil || res.Ended != pirn.EndedFinished || len(res.Script) != 4 {
 		t.Fatalf("%v %+v", err, res)
 	}
+	firstRuns.of[key] = string(must(json.Marshal(res)))
 	return roundTrip(t, res)
 }
+
+var firstRuns = struct {
+	sync.Mutex
+	of map[string]string
+}{of: map[string]string{}}
 
 // again runs q with prev as the script the last run kept, Claude playing
 // turns (none: Claude must not be asked), and a person who says yes.
@@ -166,6 +183,18 @@ func TestInv_TolerantReplayCarriesOnOverAChangeElsewhere(t *testing.T) {
 	}
 	if told := toldClaude(api); !strings.Contains(told, "It stopped before action 3 of 4, because the page changed since the recorded run") || !strings.Contains(told, "2. browser_fill_form") {
 		t.Errorf("Claude was told: %s", told)
+	}
+	// The record says which action ran on a page that differed, and where
+	// it differed; the reason for the hand-over, which the run page
+	// shows, says it too, and Claude is told once.
+	changed := `it no longer has "- heading \"Volunteer\" [level=1]"; it now has "- region \"Cookies\":"; it now has "- paragraph: We use cookies."; it now has "- button \"Accept\""; it now has "- heading \"Volunteer with us\" [level=1]"`
+	if !reflect.DeepEqual(rp.Tolerated, []pirn.Tolerated{{At: 2, Changed: changed}}) || !strings.HasSuffix(rp.Why, "(action 2 ran although "+changed+")") || strings.Count(toldClaude(api), "action 2 ran although") != 1 {
+		t.Errorf("the record: %+v\nwhy: %s", rp.Tolerated, rp.Why)
+	}
+	// Its own script is of the page as it is now: the next run is exact
+	// again, whole and without Claude.
+	if res, _, _, _ := again(t, tolerantSignUp, res); !reflect.DeepEqual(*res.Replay, pirn.ActReplay{From: "r1", Record: strings.Repeat("c", 40), Steps: 4, Replayed: 4}) || res.Turns != 0 {
+		t.Errorf("the next run: %+v", res.Replay)
 	}
 }
 
@@ -515,6 +544,23 @@ func TestInv_WikiSaysHowAPageMayChange(t *testing.T) {
 	if err := d.Decode(&shown); err != nil || !reflect.DeepEqual(shown.Regions, fill.Regions) || !reflect.DeepEqual(shown.Places, fill.Places) {
 		t.Errorf("the wiki shows %+v (%v); the step keeps %+v %+v", shown, err, fill.Regions, fill.Places)
 	}
+	// And the record it shows is the record of replaying that fill on a
+	// page whose Name label gained a colon.
+	_, rest, _ := strings.Cut(sec, "```json\n")
+	_, told, _ := strings.Cut(rest, "```json\n")
+	told, _, _ = strings.Cut(told, "\n```")
+	var record pirn.ActReplay
+	d = json.NewDecoder(strings.NewReader(told))
+	d.DisallowUnknownFields()
+	prev := recordedAs(t, tolerantSignUp)
+	servePage(t, renamed)
+	res, _, _, _ := again(t, tolerantSignUp, prev, finished)
+	if err := d.Decode(&record); err != nil || len(record.Tolerated) != 1 || !reflect.DeepEqual(record.Tolerated, res.Replay.Tolerated) {
+		t.Errorf("the wiki shows %+v (%v); the record is %+v", record.Tolerated, err, res.Replay.Tolerated)
+	}
+	if !strings.Contains(sec, fmt.Sprintf("at most %d KiB, `MaxChanged`", pirn.MaxChanged>>10)) || !strings.Contains(sec, "[[/images/heal.svg|alt=") {
+		t.Error("the wiki doesn't say how much of a change the record keeps, or has no diagram")
+	}
 	if pirn.RefindEdits != 1 || pirn.RefindShare != 4 || pirn.RefindMargin != 2 {
 		t.Errorf("the wiki says one edit, a quarter of the name, two edits further; the code says %d, a %dth, %d", pirn.RefindEdits, pirn.RefindShare, pirn.RefindMargin)
 	}
@@ -547,9 +593,12 @@ var renamed = strings.NewReplacer("text: Name", `text: "Name:"`, `textbox "Name"
 func TestInv_TolerantReplayFindsARenamedElementAgain(t *testing.T) {
 	set := servePage(t, volunteer)
 	exact, prev := recordedAs(t, signUp), recordedAs(t, tolerantSignUp)
-	for name, c := range map[string]struct{ page, now string }{
-		"one edit":  {renamed, "Name:"},
-		"case only": {strings.NewReplacer("text: Name", "text: NAME", `textbox "Name" [ref=e5]`, `textbox "NAME" [ref=e50]`).Replace(volunteer), "NAME"},
+	for name, c := range map[string]struct {
+		page, now string
+		edits     int
+	}{
+		"one edit":  {renamed, "Name:", 1},
+		"case only": {strings.NewReplacer("text: Name", "text: NAME", `textbox "Name" [ref=e5]`, `textbox "NAME" [ref=e50]`).Replace(volunteer), "NAME", 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			set(c.page)
@@ -559,8 +608,14 @@ func TestInv_TolerantReplayFindsARenamedElementAgain(t *testing.T) {
 			}
 			res, _, b, asked := again(t, tolerantSignUp, prev, actTurn("tool_use", look), actTurn("tool_use", askToSend), actTurn("tool_use", next), finished)
 			rp := res.Replay
-			if rp == nil || rp.Replayed != 2 || rp.At != 3 || !rp.HandedOver || !strings.Contains(rp.Why, "1 element found again under a new name") || res.Ended != pirn.EndedFinished || *asked != 1 {
+			if rp == nil || rp.Replayed != 2 || rp.At != 3 || !rp.HandedOver || !strings.Contains(rp.Why, "a replay never sends over a change") || res.Ended != pirn.EndedFinished || *asked != 1 {
 				t.Fatalf("a tolerant replay: %+v, ended %s, asked %d", rp, res.Ended, *asked)
+			}
+			// The record says what was found again: from, to, how close.
+			from, to := pirn.Locator{Role: "textbox", Name: "Name"}, pirn.Locator{Role: "textbox", Name: c.now}
+			if len(rp.Tolerated) != 1 || rp.Tolerated[0].At != 2 || !reflect.DeepEqual(rp.Tolerated[0].Refound, []pirn.Refound{{From: from, To: to, Edits: c.edits}}) ||
+				!strings.Contains(rp.Why, fmt.Sprintf("on %s for %s, %d edit", to, from, c.edits)) {
+				t.Errorf("the record: %+v\nwhy: %s", rp.Tolerated, rp.Why)
 			}
 			// The recorded fill went to the renamed box.
 			data, _ := os.ReadFile(b.calls)
@@ -603,6 +658,7 @@ func TestInv_RefindTakesNothingInDoubt(t *testing.T) {
 		"moved":               {form(box("Email", "e7"), box("Name:", "e50")), `"Name:" is in a form that changed in more than that name`},
 		"swapped and renamed": {form(box("Email:", "e7"), box("Name:", "e50")), `"Name:" is in a form that changed in more than that name`},
 		"more changed":        {form(box("Name:", "e50"), box("Email", "e7"), box("Company", "e70")), `"Name:" is in a form that changed in more than that name`},
+		"two renamed":         {strings.NewReplacer("text: Email", "text: E-mail", `textbox "Email" [ref=e7]`, `textbox "E-mail" [ref=e70]`).Replace(renamed), `"Name:" is in a form that changed in more than that name`},
 		"its line changed":    {strings.Replace(renamed, `textbox "Name:" [ref=e50]`, `textbox "Name:" [disabled] [ref=e50]`, 1), `"Name:" isn't the recorded element under a new name`},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -652,5 +708,104 @@ func TestInv_RefindComparesNamesWithDetailsAsPlaceholders(t *testing.T) {
 	if rp := res.Replay; rp == nil || rp.Replayed != 2 || rp.HandedOver || res.Script[1].Targets[0].Name != "Continue as ⟨name⟩!" ||
 		!strings.Contains(string(data), `browser_click {"element":"Continue","target":"e80"}`) || strings.Contains(string(must(json.Marshal(res))), "Lovelace") {
 		t.Errorf("%+v, script %+v, browser:\n%s", res.Replay, res.Script, data)
+	}
+}
+
+// TestInv_TheRecordSaysWhatWasTolerated: a tolerant replay's record
+// names every action that ran on a page that differed, and where the page
+// differed, with the person's details as placeholders; a replay that did
+// the whole script so says it in the step's answer too, which the run
+// page shows, still without a call to Claude. A record that says a replay
+// tolerated what none can have (an action it doesn't have, out of order,
+// more than it replayed, an element found again across a role or further
+// than the threshold, nothing said of the change) isn't an act record.
+// (Roadmap 12.2.)
+func TestInv_TheRecordSaysWhatWasTolerated(t *testing.T) {
+	set := servePage(t, volunteer)
+	q := tolerantSignUp
+	q.Uses = []string{"name"}
+	profile := func(context.Context, string) (string, bool, error) { return "Ada Lovelace", true, nil }
+	a, _ := newAct(t, newActAPI(t, actTurn("tool_use", navigate), actTurn("tool_use", fillName), finished))
+	a.Profile = profile
+	first, err := a.Run(context.Background(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first = roundTrip(t, first)
+	set(strings.Replace(volunteer, `"Volunteer"`, `"Welcome back, Ada Lovelace"`, 1))
+	a, _ = newAct(t, noClaude(t))
+	a.Profile, a.Script = profile, from(first, nil)
+	res, err := a.Run(context.Background(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res = roundTrip(t, res)
+	changed := `"- heading \"Volunteer\" [level=1]" is now "- heading \"Welcome back, ⟨name⟩\" [level=1]"`
+	want := pirn.ActReplay{From: "r1", Record: strings.Repeat("c", 40), Steps: 2, Replayed: 2, Tolerated: []pirn.Tolerated{{At: 2, Changed: changed}}}
+	if !reflect.DeepEqual(*res.Replay, want) || res.Ended != pirn.EndedFinished || res.Turns != 0 || res.InputTokens+res.OutputTokens != 0 {
+		t.Fatalf("the record: %+v, ended %s", res.Replay, res.Ended)
+	}
+	if !strings.HasPrefix(res.Text, "Replayed, without Claude, the 2 actions run r1 recorded. Since that run the page had changed, somewhere else than in the forms acted on: action 2 ran although "+changed+".\n\n") || strings.Contains(string(must(json.Marshal(res))), "Lovelace") {
+		t.Errorf("the answer: %s", res.Text)
+	}
+	// A replay that hands over later, for another reason, tells Claude
+	// what it had already done on a page that differed: Claude didn't
+	// choose those actions.
+	hover := browserUse("h", "browser_hover", `{"element":"Next","target":"e8"}`)
+	set(volunteer)
+	a, _ = newAct(t, newActAPI(t, actTurn("tool_use", navigate), actTurn("tool_use", fillName), actTurn("tool_use", hover), finished))
+	a.Profile = profile
+	three, err := a.Run(context.Background(), q)
+	if err != nil || len(three.Script) != 3 {
+		t.Fatalf("%v %+v", err, three.Script)
+	}
+	three = roundTrip(t, three)
+	set(elsewhere)
+	api := newActAPI(t, finished)
+	a, _ = newAct(t, api)
+	a.Profile, a.Script = profile, from(three, nil)
+	a.OnProgress = func(r pirn.ActResult, _ reed.Frame) {
+		if len(r.Calls) == 2 {
+			set(fieldAdded) // the form itself changes once it is filled in
+		}
+	}
+	later, err := a.Run(context.Background(), q)
+	if rp := later.Replay; err != nil || rp.Replayed != 2 || rp.At != 3 || !rp.HandedOver || len(rp.Tolerated) != 1 || rp.Tolerated[0].At != 2 || !strings.Contains(rp.Why, "the replay didn't carry on") {
+		t.Fatalf("%v %+v", err, later.Replay)
+	}
+	if told := toldClaude(api); !strings.Contains(told, "Some of that was done on a page that differed from the recorded one, the action's own form being the one recorded: action 2 ran although it no longer has") {
+		t.Errorf("Claude was told: %s", told)
+	}
+	// What no tolerant replay can have done isn't a record of one.
+	for name, change := range map[string]func(*pirn.ActReplay){
+		"action 0":         func(r *pirn.ActReplay) { r.Tolerated[0].At = 0 },
+		"past the script":  func(r *pirn.ActReplay) { r.Tolerated[0].At = 3 },
+		"out of order":     func(r *pirn.ActReplay) { r.Tolerated = append(r.Tolerated, pirn.Tolerated{At: 1, Changed: "x"}) },
+		"twice":            func(r *pirn.ActReplay) { r.Tolerated = append(r.Tolerated, r.Tolerated[0]) },
+		"more than it did": func(r *pirn.ActReplay) { r.Replayed, r.HandedOver, r.At = 0, true, 1 },
+		"nothing said":     func(r *pirn.ActReplay) { r.Tolerated[0].Changed = "" },
+		"too much said":    func(r *pirn.ActReplay) { r.Tolerated[0].Changed = strings.Repeat("x", pirn.MaxChanged+1) },
+		"across a role": func(r *pirn.ActReplay) {
+			r.Tolerated[0].Refound = []pirn.Refound{{From: pirn.Locator{Role: "textbox", Name: "Send"}, To: pirn.Locator{Role: "button", Name: "Send"}}}
+		},
+		"too far": func(r *pirn.ActReplay) {
+			r.Tolerated[0].Refound = []pirn.Refound{{From: pirn.Locator{Role: "textbox", Name: "Email"}, To: pirn.Locator{Role: "textbox", Name: "Email address"}, Edits: 8}}
+		},
+		"two found again": func(r *pirn.ActReplay) {
+			f := pirn.Refound{From: pirn.Locator{Role: "textbox", Name: "Email"}, To: pirn.Locator{Role: "textbox", Name: "E-mail"}, Edits: 1}
+			r.Tolerated[0].Refound = []pirn.Refound{f, f}
+		},
+		"no role": func(r *pirn.ActReplay) {
+			r.Tolerated[0].Refound = []pirn.Refound{{From: pirn.Locator{Name: "Email"}, To: pirn.Locator{Name: "E-mail"}, Edits: 1}}
+		},
+	} {
+		r := res
+		rp := *res.Replay
+		rp.Tolerated = append([]pirn.Tolerated(nil), res.Replay.Tolerated...)
+		r.Replay = &rp
+		change(&rp)
+		if _, ok := pirn.ParseAct(string(must(json.Marshal(r)))); ok {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }

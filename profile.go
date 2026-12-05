@@ -238,6 +238,13 @@ func (r redactor) result(res *ActResult) {
 	}
 	if res.Replay != nil {
 		res.Replay.Why = r.text(res.Replay.Why)
+		for i := range res.Replay.Tolerated { // roadmap 12.2
+			tol := &res.Replay.Tolerated[i]
+			tol.Changed = r.text(tol.Changed)
+			for j := range tol.Refound {
+				tol.Refound[j].From.Name, tol.Refound[j].To.Name = r.text(tol.Refound[j].From.Name), r.text(tol.Refound[j].To.Name)
+			}
+		}
 	}
 	for i := range res.Held {
 		res.Held[i] = r.text(res.Held[i])
