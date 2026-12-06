@@ -362,7 +362,7 @@ func near(st ScriptStep, input []byte, snapshot string, red redactor) ScriptStep
 			return st
 		}
 		s, e, ok := regionOf(lines, at)
-		if !ok {
+		if !ok || !alone(snapshot, st.Targets[len(places)], red) { // or one of several that read alike (doubt.go)
 			return st
 		}
 		r, isSeen := seen[s]
@@ -641,6 +641,9 @@ func (t *tolerance) fit(st ScriptStep, snap string) (targets []Locator, found []
 	taken := map[string]bool{}
 	for k, l := range st.Targets {
 		p := st.Places[k]
+		if why := t.alike(st, l, snap); why != "" { // doubt.go
+			return nil, nil, why
+		}
 		ref, ok := refOf(snap, l, t.red)
 		if !ok {
 			gone[p.Region] = append(gone[p.Region], k)
