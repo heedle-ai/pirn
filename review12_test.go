@@ -205,3 +205,57 @@ func TestInv_WorkAfterAHandOverCountsAgainstTheBudget(t *testing.T) {
 		t.Errorf("the timeout leaves %v beyond the budget and the waits", slack)
 	}
 }
+
+// TestInv_AHandBackTheWheelTookIsNeverRecordedAsNoOne: "I've finished", a
+// word for Claude, or a plain hand back that the wheel took is what the
+// record says and what the step does, also when the wait for the person
+// ran out at the same moment: never "no one came". Here the wait is over
+// as it begins, and the person has already said they've finished, or left
+// a word: both are ready at once, every time. (Review of roadmap 12.3,
+// finding 9, reproduced: the wheel answered that it took them, and about
+// every other time the hand-over was recorded as no one having come, the
+// step going on with Claude.)
+func TestInv_AHandBackTheWheelTookIsNeverRecordedAsNoOne(t *testing.T) {
+	for name, c := range map[string]struct {
+		hand         func(w *pirn.Wheel) error
+		ended, step  string
+		note, calls  string
+		turnsOfClaud int
+	}{
+		"finished": {func(w *pirn.Wheel) error { return w.Finish() }, pirn.HandOverFinished, pirn.EndedByYou, "", "browser_navigate ask_person", 2},
+		"a word":   {func(w *pirn.Wheel) error { return w.HandBackWith("use the second address") }, pirn.HandOverBack, pirn.EndedFinished, "use the second address", "browser_navigate ask_person browser_snapshot", 4},
+		"plainly":  {func(w *pirn.Wheel) error { w.HandBack(); return nil }, pirn.HandOverBack, pirn.EndedFinished, "", "browser_navigate ask_person browser_snapshot", 4},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for i := 0; i < 10; i++ {
+				api := newActAPI(t, actTurn("tool_use", navigate), actTurn("tool_use", askPerson), actTurn("tool_use", look), finished)
+				a, _ := newAct(t, api)
+				a.ConfirmWithin = time.Nanosecond // the wait is over as it begins
+				a.Wheels = &pirn.Wheels{CheckNote: func(string) error { return nil }}
+				took := false
+				a.OnProgress = func(r pirn.ActResult, _ reed.Frame) {
+					// In the step's own beat as the wait begins: before it looks.
+					if r.Wheel == nil || took {
+						return
+					}
+					took = true
+					w, ok := a.Wheels.Wheel(r.Wheel.ID)
+					if !ok {
+						t.Error("a step waiting for a person isn't in the registry")
+						return
+					}
+					if err := c.hand(w); err != nil {
+						t.Errorf("the wheel didn't take it: %v", err)
+					}
+				}
+				res, err := a.Run(context.Background(), signUp)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(res.HandOvers) != 1 || res.HandOvers[0].Ended != c.ended || res.HandOvers[0].Note != c.note || res.Ended != c.step || did(res) != c.calls || len(api.reqs) != c.turnsOfClaud {
+					t.Fatalf("run %d: the wheel took it, and the record says %+v; the step ended %s after %d turns: %s", i, res.HandOvers, res.Ended, len(api.reqs), did(res))
+				}
+			}
+		})
+	}
+}
