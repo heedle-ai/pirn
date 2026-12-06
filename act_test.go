@@ -1231,9 +1231,13 @@ func TestInv_DetailsAreKeptInTheKeychain(t *testing.T) {
 	}
 }
 
-// fakeShot is a blank screenshot the size of the page, encoded once.
+// fakeShot is a blank screenshot, encoded once: the page's shape at an
+// eighth of its size. pirn only hands a screenshot to reed, whose own
+// tests check what a frame of a full one is (TestInv_FramesAreSmall), and
+// decoding a full one after every action made the act tests several times
+// slower under the race detector.
 var fakeShot = sync.OnceValue(func() []byte {
 	var b bytes.Buffer
-	png.Encode(&b, image.NewRGBA(image.Rect(0, 0, reed.Width, reed.Height)))
+	png.Encode(&b, image.NewRGBA(image.Rect(0, 0, reed.Width/8, reed.Height/8)))
 	return b.Bytes()
 })
