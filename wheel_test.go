@@ -131,8 +131,11 @@ func TestInv_PersonTakesTheWheel(t *testing.T) {
 		!strings.Contains(res.Calls[1].Output, "a person acted") || res.Calls[1].URL != signedIn || res.URL != signedIn || (*seen)[1].URL != signedIn {
 		t.Fatalf("result %+v", res)
 	}
-	if len(res.Script) != 0 { // a replay can't redo what a person did (roadmap 9.9)
-		t.Errorf("a step a person acted in kept a script: %+v", res.Script)
+	// A replay can't redo what a person did (roadmap 9.9): the script keeps
+	// only that Claude asked for one here, twice, and why (roadmap 12.3,
+	// through.go).
+	if len(res.Script) != 3 || res.Script[1].Tool != pirn.AskPersonTool || res.Script[1].Input != `{"reason":"The form asks me to sign in."}` || res.Script[2].Tool != pirn.AskPersonTool {
+		t.Errorf("the script of a step a person acted in: %+v", res.Script)
 	}
 	if strings.Join(res.SentByYou, " ") != "POST https://forms.example.org/volunteer/signin POST https://forms.example.org/volunteer/signin" {
 		t.Errorf("sent by you: %v", res.SentByYou)
