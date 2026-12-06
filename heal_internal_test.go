@@ -161,11 +161,12 @@ const (
 
 // TestInv_AnElementsOwnForm: the form or region a tolerant replay compares
 // is, for every field and button of reed's practice forms as Playwright
-// shows them, the form's own block: the smallest block around the element
-// holding both a field and a button, since a <form> without a name is a
-// plain group in the outline (a radio's is its form, not its fieldset; a
-// field's inside a frame is the form inside the frame; a wizard's is the
-// step shown). A block the outline names a form, a search or a dialog
+// shows them, the form's own block: the outermost block around the
+// element, below the page's own, holding both a field and a button, since
+// a <form> without a name is a plain group in the outline (a radio's is
+// its form, not its fieldset; a field's inside a frame is the frame; a
+// wizard's is the step shown; a field with a button of its own is in the
+// form around both). A block the outline names a form, a search or a dialog
 // wins over a smaller one inside it. An element with neither around it (a
 // banner's button, a page with no button at all) has the whole page for
 // its region: it keeps no form, and replays only exactly. (Roadmap 12.2.)
@@ -177,8 +178,9 @@ func TestInv_AnElementsOwnForm(t *testing.T) {
 		"the button":         {contactSnap, "e12", "- generic [ref=e3]:", `- button "Send" [ref=e12]`},
 		"a radio":            {conditionalSnap, "e12", "- generic [ref=e6]:", `- button "Book" [ref=e15]`},
 		"a banner's button":  {conditionalSnap, "e4", "- generic [active] [ref=e1]:", `- button "Book" [ref=e15]`},
-		"in a frame":         {iframeSnap, "f1e4", "- generic [ref=f1e2]:", `- button "Subscribe" [ref=f1e7]`},
-		"a dropdown":         {iframeSnap, "f1e6", "- generic [ref=f1e2]:", `- button "Subscribe" [ref=f1e7]`},
+		"in a frame":         {iframeSnap, "f1e4", "- iframe [ref=e4]:", `- button "Subscribe" [ref=f1e7]`},
+		"a dropdown":         {iframeSnap, "f1e6", "- iframe [ref=e4]:", `- button "Subscribe" [ref=f1e7]`},
+		"its own button":     {transfer, "e5", "- generic [ref=e3]:", `- button "Send" [ref=e10]`},
 		"a wizard's step":    {wizardSnap, "e7", "- generic [ref=e4]:", `- button "Next" [ref=e10]`},
 		"no button":          {tricksSnap, "e9", "", ""},
 		"the page's body":    {contactSnap, "e1", "", ""},

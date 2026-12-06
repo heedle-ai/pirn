@@ -92,3 +92,45 @@ func scriptStepFor(page string, l Locator, red redactor) (ScriptStep, bool) {
 	outline := red.text(outlineOf(page))
 	return ScriptStep{Tool: "browser_type", Input: `{"target":"@0"}`, Targets: []Locator{l}, Outline: clip(outline, MaxOutline), OutlineSHA: sha(outline)}, true
 }
+
+// transfer is a form whose Date field has a button of its own.
+const transfer = `- generic [ref=e1]:
+  - heading "Transfer" [level=1] [ref=e2]
+  - generic [ref=e3]:
+    - generic [ref=e4]:
+      - textbox "Date" [ref=e5]
+      - button "Open calendar" [ref=e6]
+    - generic [ref=e7]:
+      - textbox "From account" [ref=e8]
+      - textbox "To account" [ref=e9]
+    - button "Send" [ref=e10]`
+
+// TestInv_AFieldWithItsOwnButtonIsStillInItsForm: an element's own form
+// is the outermost block around it, below the page's own, that holds a
+// field and a button, never a smaller one inside it. A Date field with a
+// calendar button in a wrapper of their own is in the form the wrapper is
+// in: a field added to that form, a box ticked in it, two of its labels
+// swapped each hand over, though the wrapper is line for line the one
+// recorded; a change outside the form is still carried on over. (Review
+// of roadmap 12.2, finding 2: the smallest such block was the wrapper.)
+func TestInv_AFieldWithItsOwnButtonIsStillInItsForm(t *testing.T) {
+	red := newRedactor(nil)
+	date, _ := locatorOf(transfer, "e5", red)
+	st := near(ScriptStep{Tool: "browser_type", Targets: []Locator{date}}, []byte(`{"target":"e5"}`), transfer, red)
+	if len(st.Regions) != 1 || !strings.HasSuffix(st.Regions[0].Text, `- button "Send"`) || st.Places[0].Line != 2 {
+		t.Errorf("the Date field's form is kept as %+v %+v", st.Regions, st.Places)
+	}
+	tol := &tolerance{on: true, red: red}
+	for name, now := range map[string]string{
+		"a field added to the form": strings.Replace(transfer, `    - button "Send"`, "    - generic [ref=e20]:\n      - checkbox \"Repeat every month\" [checked] [ref=e21]\n    - button \"Send\"", 1),
+		"two labels swapped":        strings.NewReplacer(`"From account"`, `"To account"`, `"To account"`, `"From account"`).Replace(transfer),
+		"a field gone from it":      strings.Replace(transfer, "      - textbox \"To account\" [ref=e9]\n", "", 1),
+	} {
+		if _, _, why := tol.fit(st, now); !strings.Contains(why, "changed") {
+			t.Errorf("%s: tolerated (%q)", name, why)
+		}
+	}
+	if _, _, why := tol.fit(st, strings.Replace(transfer, `"Transfer"`, `"Send money"`, 1)); why != "" {
+		t.Errorf("the headline reworded: %s", why)
+	}
+}
