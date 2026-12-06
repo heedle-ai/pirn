@@ -85,3 +85,89 @@ func TestInv_APasteNeverUnhidesWhatIsTypedNext(t *testing.T) {
 		}
 	}
 }
+
+// TestInv_AHandOverCancelsTheYesItself: a yes waiting for its click is
+// cancelled by the hand-over, not by Claude asking again. A person says
+// yes to a send and takes the wheel before the click; handed the browser
+// back, Claude clicks anyway, without a new confirmation: the hold never
+// opens, and nothing is sent on the old yes. (Review of roadmap 12.3,
+// finding 6: PIRN-1231's test passed with the cancelling removed, because
+// its Claude always asked again.)
+func TestInv_AHandOverCancelsTheYesItself(t *testing.T) {
+	api := newActAPI(t, actTurn("tool_use", navigate), actTurn("tool_use", askToSend), actTurn("tool_use", next), actTurn("tool_use", next), finished)
+	a, b := newAct(t, api)
+	a.Confirm = func(context.Context, pirn.ActPending) (bool, error) { return true, nil }
+	asked := false
+	taker(t, &a, func(r pirn.ActResult) bool {
+		if asked || len(r.Calls) != 2 || r.Calls[1].Tool != pirn.ConfirmTool || r.Calls[1].IsError || r.Pending != nil {
+			return false
+		}
+		asked = true
+		return true
+	}, func(w *pirn.Wheel) { w.HandBack() })
+	res, err := a.Run(context.Background(), signUp)
+	if err != nil || res.Ended != pirn.EndedFinished {
+		t.Fatalf("%v %s: %s", err, res.Ended, did(res))
+	}
+	if did(res) != "browser_navigate confirm hand_over browser_click! browser_click" || len(res.HandOvers) != 1 {
+		t.Fatalf("calls: %s", did(res))
+	}
+	if c := codes(t, b); strings.Contains(c, "release") || strings.Count(c, "browser_click") != 1 {
+		t.Errorf("the hold opened on a yes given before the person took the wheel: %s", c)
+	}
+	if !strings.Contains(res.Calls[2].Output, "The confirmation you had is cancelled") {
+		t.Errorf("Claude wasn't told the yes was cancelled: %s", res.Calls[2].Output)
+	}
+}
+
+// TestInv_LaterActionsOfATakenTurnAreNotRun: when a person takes the
+// wheel before one action of a turn of Claude's, the turn's later actions
+// aren't run either: Claude chose them for the page as it was. (Review of
+// roadmap 12.3, finding 6: no test of PIRN-1235 had two actions in such a
+// turn, so they passed with the rule removed.)
+func TestInv_LaterActionsOfATakenTurnAreNotRun(t *testing.T) {
+	api := newActAPI(t, actTurn("tool_use", navigate), actTurn("tool_use", look, next, fillName), actTurn("tool_use", look), finished)
+	a, b := newAct(t, api)
+	taker(t, &a, after(1), func(w *pirn.Wheel) { w.HandBack() })
+	res, err := a.Run(context.Background(), signUp)
+	if err != nil || res.Ended != pirn.EndedFinished {
+		t.Fatalf("%v %s: %s", err, res.Ended, did(res))
+	}
+	if did(res) != "browser_navigate hand_over browser_snapshot! browser_click! browser_fill_form! browser_snapshot" {
+		t.Errorf("calls: %s", did(res))
+	}
+	if c := codes(t, b); strings.Contains(c, "browser_click") || strings.Contains(c, "browser_fill_form") {
+		t.Errorf("an action Claude chose before the person drove ran after they handed back: %s", c)
+	}
+	for _, i := range []int{3, 4} {
+		if !strings.Contains(res.Calls[i].Output, "the person had the wheel earlier in this turn") {
+			t.Errorf("call %d was answered: %s", i, res.Calls[i].Output)
+		}
+	}
+}
+
+// TestInv_APasswordPageHandedBackStopsNothingAgain: the password rule
+// stops a step once for a page. After the person hands that page back
+// unchanged, an action that would type into the password field is still
+// refused, and never run, but the step doesn't pause for a person a second
+// time: Claude is told why, and goes on. (Review of roadmap 12.3, finding
+// 6: only the code rule's quiet page was tested, so PIRN-1238 held with
+// the password rule's own check removed.)
+func TestInv_APasswordPageHandedBackStopsNothingAgain(t *testing.T) {
+	t.Setenv("FAKE_PASSWORD", "1")
+	typePassword := browserUse("t5", "browser_type", `{"element":"Password","target":"e9","text":"hunter2"}`)
+	api := newActAPI(t, actTurn("tool_use", navigate), actTurn("tool_use", typePassword), actTurn("tool_use", typePassword), actTurn("tool_use", typePassword), finished)
+	a, b := newAct(t, api)
+	seen, _ := taker(t, &a, never, func(w *pirn.Wheel) { w.HandBack() })
+	res, err := a.Run(context.Background(), signUp)
+	if err != nil || res.Ended != pirn.EndedFinished {
+		t.Fatalf("%v %s: %s", err, res.Ended, did(res))
+	}
+	if len(*seen) != 1 || len(res.HandOvers) != 1 || did(res) != "browser_navigate browser_type! hand_over browser_type! browser_type!" {
+		t.Errorf("stopped %d times: %s", len(*seen), did(res))
+	}
+	out, _ := json.Marshal(res)
+	if strings.Contains(codes(t, b), "browser_type") || strings.Contains(string(out), "hunter2") {
+		t.Errorf("a refused action ran or was kept: %s", codes(t, b))
+	}
+}
