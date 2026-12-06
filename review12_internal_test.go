@@ -259,3 +259,35 @@ func TestInv_AHumanCheckIsNamedByItsOwnElements(t *testing.T) {
 		}
 	}
 }
+
+// TestInv_AnElementTheStepAlreadyActsOnIsNeverTakenForAnother: when one
+// of an action's elements is gone, the element taken for it is never one
+// the same action already acts on. With two forms that read alike but for
+// a name one edit apart ("Email" in one, "E-mail" in the other), and the
+// first form gone, the second form is, line for line, the first under a
+// new name: without this rule the action would fill the one box twice.
+// (Review of roadmap 12.2, finding 6: the rule had no test, and was
+// thought unreachable. It is reached when the other element sits in
+// another form.)
+func TestInv_AnElementTheStepAlreadyActsOnIsNeverTakenForAnother(t *testing.T) {
+	page := `- generic [ref=e1]:
+  - generic [ref=e2]:
+    - textbox "Email" [ref=e3]
+    - button "Join" [ref=e4]
+  - generic [ref=e5]:
+    - textbox "E-mail" [ref=e6]
+    - button "Join" [ref=e7]`
+	red := newRedactor(nil)
+	first, _ := locatorOf(page, "e3", red)
+	second, _ := locatorOf(page, "e6", red)
+	st := near(ScriptStep{Tool: "browser_fill_form", Targets: []Locator{first, second}}, []byte(`{"fields":[{"target":"e3"},{"target":"e6"}]}`), page, red)
+	if len(st.Regions) != 2 || len(st.Places) != 2 {
+		t.Fatalf("recorded as %+v %+v", st.Regions, st.Places)
+	}
+	tol := &tolerance{on: true, red: red}
+	gone := strings.Replace(page, "  - generic [ref=e2]:\n    - textbox \"Email\" [ref=e3]\n    - button \"Join\" [ref=e4]\n", "", 1)
+	targets, found, why := tol.fit(st, gone)
+	if !strings.Contains(why, "the step already acts on it") {
+		t.Errorf("the first form gone: %v %+v %q", targets, found, why)
+	}
+}
