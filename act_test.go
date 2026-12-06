@@ -127,7 +127,8 @@ func fakeBrowser() *mcp.Server {
 				changed += "- textbox \"Verification code\" [ref=e30]\n"
 			}
 			if os.Getenv("FAKE_HUMAN_CHECK") != "" && strings.HasSuffix(page, "/volunteer") {
-				changed += "- heading \"Verify you are human\" [level=1] [ref=e31]\n"
+				// Only the check: the form's own field and button aren't on it.
+				return text(fmt.Sprintf("### Page\n- Page URL: %s\n- Page Title: Just a moment...\n### Snapshot\n- generic [ref=e1]:\n  - heading \"Verify you are human\" [level=1] [ref=e31]\n  - iframe [ref=e32]:\n    - checkbox \"Verify you are human\" [ref=f1e2]\n### Events\n- [LOG] x", page)), nil, nil
 			}
 			// An element's ref stays as Playwright keeps it; the ref of a
 			// new element (the generic one) differs (roadmap 9.9).

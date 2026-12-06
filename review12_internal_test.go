@@ -216,3 +216,46 @@ func TestInv_TypingIsRefusedOnceItCouldNotBeHidden(t *testing.T) {
 		t.Errorf("to hide: %d things", len(got))
 	}
 }
+
+// TestInv_AHumanCheckIsNamedByItsOwnElements: a page is only a check that
+// you're human when a heading, a checkbox or a button of it says so, and
+// it has nothing else to do: at most one other field, tick boxes counted,
+// and no other button. A badge ("protected by reCAPTCHA", in a paragraph,
+// a footer or a frame of its own) on a newsletter box, a thank-you page
+// or a page of tick boxes stops nothing. And when no one comes to a human
+// check, Claude isn't told to stop: it reads the page, and stops only if
+// the check is still there. (Review of roadmap 12.3, finding 5: a badge
+// in a footer paused ordinary small pages, and a step that had already
+// sent its form could end as stopped.)
+func TestInv_AHumanCheckIsNamedByItsOwnElements(t *testing.T) {
+	const badge = "This site is protected by reCAPTCHA and the Google Privacy Policy and Terms of Service apply."
+	for name, c := range map[string]struct{ snap, want string }{
+		"a newsletter box with a badge":  {"- generic [ref=e1]:\n  - heading \"Get our newsletter\" [level=1] [ref=e2]\n  - generic [ref=e3]:\n    - textbox \"Email\" [ref=e4]\n    - button \"Subscribe\" [ref=e5]\n  - paragraph [ref=e6]: " + badge, ""},
+		"a thank-you page with a badge":  {"- generic [ref=e1]:\n  - heading \"Thank you\" [level=1] [ref=e2]\n  - paragraph [ref=e3]: We have your message and will reply within two days.\n  - contentinfo [ref=e4]:\n    - paragraph [ref=e5]: " + badge, ""},
+		"tick boxes with a badge":        {"- generic [ref=e1]:\n  - heading \"Delete account\" [level=1] [ref=e2]\n  - checkbox \"Yes, delete everything\" [ref=e3]\n  - checkbox \"Also unsubscribe me\" [ref=e4]\n  - button \"Delete\" [ref=e5]\n  - paragraph [ref=e6]: protected by hCaptcha", ""},
+		"a badge in a frame of its own":  {"- generic [ref=e1]:\n  - heading \"Thank you\" [level=1] [ref=e2]\n  - iframe [ref=e3]:\n    - generic [ref=f1e2]:\n      - text: protected by reCAPTCHA\n      - link \"Privacy\" [ref=f1e3]\n      - link \"Terms\" [ref=f1e4]", ""},
+		"a page that says it in passing": {"- generic [ref=e1]:\n  - heading \"Thank you\" [level=1] [ref=e2]\n  - paragraph [ref=e3]: We may ask you to verify you are human next time.", ""},
+		"a box and a check and a button": {"- textbox \"Email\" [ref=e2]\n- checkbox \"I'm not a robot\" [ref=e3]\n- button \"Subscribe\" [ref=e4]", ""},
+		"two tick boxes and a check":     {"- checkbox \"Yes\" [ref=e2]\n- checkbox \"No\" [ref=e3]\n- checkbox \"I'm not a robot\" [ref=e4]", ""},
+		"a heading says so":              {"- generic [ref=e1]:\n  - heading \"Verify you are human\" [level=1] [ref=e2]\n  - paragraph [ref=e3]: example.org needs to review the security of your connection.", RuleHumanCheck},
+		"a tick box in a frame says so":  {"- generic [ref=e1]:\n  - heading \"Just a moment...\" [level=1] [ref=e2]\n  - iframe [ref=e3]:\n    - checkbox \"Verify you are human\" [ref=f1e2]\n    - link \"Privacy\" [ref=f1e3]", RuleHumanCheck},
+		"a button says so":               {"- heading \"Before we continue\" [level=1] [ref=e2]\n- button \"Press & Hold\" [ref=e3]", RuleHumanCheck},
+		"a heading names the CAPTCHA":    {"- heading \"reCAPTCHA\" [level=2] [ref=e2]\n- textbox \"Type the characters you see\" [ref=e3]", RuleHumanCheck},
+		"a heading, checking":            {"- heading \"Checking your browser before accessing example.org\" [level=1] [ref=e2]", RuleHumanCheck},
+	} {
+		if got := pageRule(c.snap); got != c.want {
+			t.Errorf("%s: rule %q, want %q", name, got, c.want)
+		}
+	}
+	noOne := func(rule string) string {
+		return HandOver{By: ByRule, Rule: rule, Reason: RuleReasons[rule], Ended: HandOverNoOne}.told(ConfirmTimeout, func() string { return "" }, nil)
+	}
+	if told := noOne(RuleHumanCheck); strings.Contains(told, "took the wheel within 30m0s. Stop") || !strings.Contains(told, "browser_snapshot") || !strings.Contains(told, "carry on") {
+		t.Errorf("no one came to a human check, and Claude is told: %s", told)
+	}
+	for _, rule := range []string{RulePassword, RuleCode} {
+		if told := noOne(rule); !strings.HasSuffix(told, "Stop and say what the person needs to do.") {
+			t.Errorf("no one came to %s, and Claude is told: %s", rule, told)
+		}
+	}
+}

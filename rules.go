@@ -48,15 +48,44 @@ var RuleReasons = map[string]string{
 var codeField = regexp.MustCompile(`(?im)^\s*- (?:textbox|spinbutton|combobox)\b[^\n"]*"[^"\n]*(one[- ]time[- ](?:pass)?(?:code|password|pin)|\botp\b|verification code|authentication code|authenticator code|(?:sms|text message|login|log-in|sign-in|2fa|two-factor|two-step|6-digit|six-digit) code|code (?:we|i) (?:sent|texted|emailed)|code from your (?:phone|app|authenticator|email|text))[^"\n]*"`)
 
 // humanCheck is what a check that you're human says of itself, and field
-// a snapshot line for anything a form is filled in with.
+// a snapshot line for anything a form is filled in with, a tick box too;
+// button is a line for a button.
 var (
 	humanCheck = regexp.MustCompile(`(?i)(verify(?:ing)? (?:that )?you(?: are|'re|’re) (?:a )?human|i(?:'m|’m| am) not a robot|are you a robot|prove you(?: are|'re|’re) (?:human|not a robot)|checking (?:if the site connection is secure|your browser)|\bre?captcha\b|\bhcaptcha\b|press (?:and|&) hold|unusual traffic from your)`)
-	field      = regexp.MustCompile(`(?m)^\s*- (?:textbox|searchbox|combobox|spinbutton|listbox|radio|slider)\b`)
+	field      = regexp.MustCompile(`^\s*- '?(?:textbox|searchbox|combobox|spinbutton|listbox|radio|slider|checkbox|switch)\b`)
+	button     = regexp.MustCompile(`^\s*- '?button\b`)
+	// checkOwn is a line of the check's own: a heading, a tick box or a
+	// button whose name says it (humanCheck). The same words in a
+	// paragraph, a footer or a link are a badge or a mention, on a page
+	// that is something else (review of roadmap 12, finding 5).
+	checkOwn = regexp.MustCompile(`^\s*- '?(?:heading|checkbox|button)\b[^"]*"(?:[^"\\]|\\.)*"`)
 )
 
 // maxCheckLines and maxCheckFields are how small a page is that is only a
 // check that you're human: a form with a CAPTCHA at its end is a form.
 const maxCheckLines, maxCheckFields = 40, 1
+
+// onlyHumanCheck says whether a page's snapshot is only a check that
+// you're human: small, a heading, tick box or button of it says so, and
+// besides those it has at most maxCheckFields fields and no button.
+func onlyHumanCheck(snapshot string) bool {
+	lines := strings.Split(strings.TrimSpace(snapshot), "\n")
+	if len(lines) > maxCheckLines {
+		return false
+	}
+	own, fields := false, 0
+	for _, l := range lines {
+		switch {
+		case humanCheck.MatchString(checkOwn.FindString(l)):
+			own = true
+		case button.MatchString(l):
+			return false
+		case field.MatchString(l):
+			fields++
+		}
+	}
+	return own && fields <= maxCheckFields
+}
 
 // pageRule says which rule a page's snapshot meets, or "": a function of
 // the snapshot alone.
@@ -64,7 +93,7 @@ func pageRule(snapshot string) string {
 	switch {
 	case codeField.MatchString(snapshot) && !cardField.MatchString(snapshot):
 		return RuleCode
-	case humanCheck.MatchString(snapshot) && strings.Count(strings.TrimSpace(snapshot), "\n") < maxCheckLines && len(field.FindAllString(snapshot, maxCheckFields+1)) <= maxCheckFields:
+	case onlyHumanCheck(snapshot):
 		return RuleHumanCheck
 	}
 	return ""
