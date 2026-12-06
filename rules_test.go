@@ -193,10 +193,12 @@ func TestInv_RulesOnlyPause(t *testing.T) {
 // TestInv_PageRulesAreFixed: which rule a page meets is a function of its
 // snapshot alone, by fixed patterns: a text field named for a one-time
 // code (never a card's security code, a postcode or a discount code), or a
-// small page that says it is checking you're human and has at most one
-// field (a form with a CAPTCHA at its end is a form; an article that
-// mentions one is an article). Text on the page that isn't a field's name
-// names no code field. (Roadmap 12.3.)
+// small page where a heading, a tick box or a button says it is checking
+// you're human, with at most one other field and no other button (a form
+// with a CAPTCHA at its end is a form; an article that mentions one is an
+// article; a badge is a badge). Text on the page that isn't a field's name
+// names no code field. (Roadmap 12.3; the review of roadmap 12, finding
+// 5.)
 func TestInv_PageRulesAreFixed(t *testing.T) {
 	form := "- textbox \"Name\" [ref=e2]\n- textbox \"Email\" [ref=e3]\n- textbox \"Message\" [ref=e4]\n"
 	var article strings.Builder
@@ -217,8 +219,10 @@ func TestInv_PageRulesAreFixed(t *testing.T) {
 		"- button \"Verification code\" [ref=e3]":                                       "",
 		"- heading \"Verify you are human\" [level=1]\n- checkbox \"I'm not a robot\"":  pirn.RuleHumanCheck,
 		"- iframe [ref=e2]:\n  - checkbox \"I’m not a robot\" [ref=f1e2]":               pirn.RuleHumanCheck,
-		"- paragraph: Checking your browser before accessing example.org":               pirn.RuleHumanCheck,
-		"- text: reCAPTCHA\n- textbox \"Type the characters you see\" [ref=e3]":         pirn.RuleHumanCheck,
+		"- heading \"Checking your browser before accessing example.org\"":              pirn.RuleHumanCheck,
+		"- heading \"reCAPTCHA\"\n- textbox \"Type the characters you see\" [ref=e3]":   pirn.RuleHumanCheck,
+		"- paragraph: Checking your browser before accessing example.org":               "", // said in passing, by no heading, tick box or button
+		"- text: reCAPTCHA\n- textbox \"Type the characters you see\" [ref=e3]":         "", // a badge beside a field
 		form + "- checkbox \"I'm not a robot\" [ref=e9]\n- button \"Send\" [ref=e10]":   "",
 		article.String():                         "",
 		form:                                     "",

@@ -220,9 +220,13 @@ var fieldRoles = map[string]bool{"textbox": true, "searchbox": true, "combobox":
 // sits in, as lines[start:end]: the nearest block around it that the
 // outline names a form, a search or a dialog; where it names none (a
 // <form> without a name of its own is a plain group to Playwright), the
-// smallest block around it that holds both a field and a button. ok is
-// false when there is neither: the element's region is then the whole
-// page, and it can only be replayed on exactly the recorded one.
+// outermost block around it, below the page's own, that holds both a
+// field and a button: never a smaller one inside it, since a field with a
+// button of its own (a date and its calendar) is still in its form
+// (review of roadmap 12, finding 2). Where only the page's own block
+// holds both, that is its region. ok is false when there is neither: the
+// element's region is then the whole page, and it can only be replayed on
+// exactly the recorded one.
 func regionOf(lines []string, at int) (start, end int, ok bool) {
 	d, isNode := indentOf(lines[at])
 	if !isNode {
@@ -249,8 +253,8 @@ func regionOf(lines []string, at int) (start, end int, ok bool) {
 		}
 	}
 	tally(s, e)
-	smallest := -1
-	var smallestEnd int
+	own := -1
+	var ownEnd int
 	for j := at - 1; j >= 0 && d > 0; j-- {
 		n, isNode := indentOf(lines[j])
 		if !isNode {
@@ -274,14 +278,14 @@ func regionOf(lines []string, at int) (start, end int, ok bool) {
 		if formRoles[roleOf(lines[j])] {
 			return s, e, true
 		}
-		if smallest < 0 && fields > 0 && buttons > 0 {
-			smallest, smallestEnd = s, e
+		if (own < 0 || n > 0) && fields > 0 && buttons > 0 {
+			own, ownEnd = s, e // the outermost below the page's own block (n is 0)
 		}
 	}
-	if smallest < 0 {
+	if own < 0 {
 		return 0, 0, false
 	}
-	return smallest, smallestEnd, true
+	return own, ownEnd, true
 }
 
 // regionText is a block of a snapshot as a Region keeps it: indented from
@@ -362,7 +366,7 @@ func near(st ScriptStep, input []byte, snapshot string, red redactor) ScriptStep
 			return st
 		}
 		s, e, ok := regionOf(lines, at)
-		if !ok {
+		if !ok || !alone(snapshot, st.Targets[len(places)], red) { // or one of several that read alike (doubt.go)
 			return st
 		}
 		r, isSeen := seen[s]
@@ -641,6 +645,9 @@ func (t *tolerance) fit(st ScriptStep, snap string) (targets []Locator, found []
 	taken := map[string]bool{}
 	for k, l := range st.Targets {
 		p := st.Places[k]
+		if why := t.alike(st, l, snap); why != "" { // doubt.go
+			return nil, nil, why
+		}
 		ref, ok := refOf(snap, l, t.red)
 		if !ok {
 			gone[p.Region] = append(gone[p.Region], k)
@@ -839,6 +846,8 @@ func (t *tolerance) refind(lines []string, snap string, old Locator, rec []strin
 		return no("%q and %q are both too close to its name to tell apart", best.name, next.name)
 	case secretName.MatchString(best.name):
 		return no("%q is named for a password, a code or a card", best.name)
+	case best.d > 0 && unsure(a, fold(best.name)) != "": // doubt.go
+		return no("%q %s", best.name, unsure(a, fold(best.name)))
 	}
 	m := refMark.FindStringSubmatch(lines[best.at])
 	if m == nil || taken[m[1]] {

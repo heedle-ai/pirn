@@ -161,11 +161,12 @@ const (
 
 // TestInv_AnElementsOwnForm: the form or region a tolerant replay compares
 // is, for every field and button of reed's practice forms as Playwright
-// shows them, the form's own block: the smallest block around the element
-// holding both a field and a button, since a <form> without a name is a
-// plain group in the outline (a radio's is its form, not its fieldset; a
-// field's inside a frame is the form inside the frame; a wizard's is the
-// step shown). A block the outline names a form, a search or a dialog
+// shows them, the form's own block: the outermost block around the
+// element, below the page's own, holding both a field and a button, since
+// a <form> without a name is a plain group in the outline (a radio's is
+// its form, not its fieldset; a field's inside a frame is the frame; a
+// wizard's is the step shown; a field with a button of its own is in the
+// form around both). A block the outline names a form, a search or a dialog
 // wins over a smaller one inside it. An element with neither around it (a
 // banner's button, a page with no button at all) has the whole page for
 // its region: it keeps no form, and replays only exactly. (Roadmap 12.2.)
@@ -177,8 +178,9 @@ func TestInv_AnElementsOwnForm(t *testing.T) {
 		"the button":         {contactSnap, "e12", "- generic [ref=e3]:", `- button "Send" [ref=e12]`},
 		"a radio":            {conditionalSnap, "e12", "- generic [ref=e6]:", `- button "Book" [ref=e15]`},
 		"a banner's button":  {conditionalSnap, "e4", "- generic [active] [ref=e1]:", `- button "Book" [ref=e15]`},
-		"in a frame":         {iframeSnap, "f1e4", "- generic [ref=f1e2]:", `- button "Subscribe" [ref=f1e7]`},
-		"a dropdown":         {iframeSnap, "f1e6", "- generic [ref=f1e2]:", `- button "Subscribe" [ref=f1e7]`},
+		"in a frame":         {iframeSnap, "f1e4", "- iframe [ref=e4]:", `- button "Subscribe" [ref=f1e7]`},
+		"a dropdown":         {iframeSnap, "f1e6", "- iframe [ref=e4]:", `- button "Subscribe" [ref=f1e7]`},
+		"its own button":     {transfer, "e5", "- generic [ref=e3]:", `- button "Send" [ref=e10]`},
 		"a wizard's step":    {wizardSnap, "e7", "- generic [ref=e4]:", `- button "Next" [ref=e10]`},
 		"no button":          {tricksSnap, "e9", "", ""},
 		"the page's body":    {contactSnap, "e1", "", ""},
@@ -230,8 +232,9 @@ func TestInv_AStepKeepsWhereItsElementsSat(t *testing.T) {
 	step := func(snap string, refs ...string) ScriptStep {
 		st := ScriptStep{Tool: "browser_fill_form"}
 		var fields []map[string]string
-		for range refs {
-			st.Targets = append(st.Targets, Locator{Role: "textbox"})
+		for _, r := range refs {
+			l, _ := locatorOf(snap, r, red) // each the only one of its role and name
+			st.Targets = append(st.Targets, l)
 		}
 		for _, r := range refs {
 			fields = append(fields, map[string]string{"target": r})
@@ -409,12 +412,15 @@ func TestInv_TheSamePlaceInItsForm(t *testing.T) {
 
 // TestInv_ATwinElsewhereIsNeverTakenForTheRecordedOne: an element is
 // found by its role, its name and which of the page's elements of that
-// role and name it is. When a twin appears elsewhere on the page (a
-// newsletter box called Email above a form with two boxes called Email),
-// that count lands on another box of the same form, which is line for
-// line the one recorded: the step still doesn't fit, because the element
-// found isn't on the recorded element's line. (Roadmap 12.2; review 51
-// round 2: two alike could swap.)
+// role and name it is. One of two that read alike (the second of a
+// form's two boxes called Email) keeps no form, so it replays only
+// exactly. And when a twin of an element that was the only one appears
+// elsewhere on the page (a newsletter box called Email above the form),
+// the step doesn't fit, though the form is line for line the one
+// recorded: a replay never chooses among elements that read alike.
+// (Roadmap 12.2; review 51 round 2: two alike could swap; the review of
+// roadmap 12, finding 1: being on the recorded line of an unchanged form
+// didn't tell two rows of a basket apart.)
 func TestInv_ATwinElsewhereIsNeverTakenForTheRecordedOne(t *testing.T) {
 	page := `- generic [ref=e1]:
   - heading "Join" [level=1] [ref=e2]
@@ -424,17 +430,26 @@ func TestInv_ATwinElsewhereIsNeverTakenForTheRecordedOne(t *testing.T) {
     - button "Join" [ref=e6]`
 	red := newRedactor(nil)
 	second, ok := locatorOf(page, "e5", red)
-	st := near(ScriptStep{Tool: "browser_type", Targets: []Locator{second}}, []byte(`{"target":"e5"}`), page, red)
-	if !ok || second.Nth != 1 || len(st.Places) != 1 || st.Places[0].Line != 2 {
-		t.Fatalf("recorded as %+v %+v", second, st.Places)
+	if st := near(ScriptStep{Tool: "browser_type", Targets: []Locator{second}}, []byte(`{"target":"e5"}`), page, red); !ok || second.Nth != 1 || len(st.Places)+len(st.Regions) != 0 {
+		t.Fatalf("the second of two recorded as %+v %+v", second, st.Places)
+	}
+	page = strings.Replace(page, "    - textbox \"Email\" [ref=e4]\n", "", 1)
+	only, ok := locatorOf(page, "e5", red)
+	st := near(ScriptStep{Tool: "browser_type", Targets: []Locator{only}}, []byte(`{"target":"e5"}`), page, red)
+	if !ok || only.Nth != 0 || len(st.Places) != 1 || st.Places[0].Line != 1 {
+		t.Fatalf("recorded as %+v %+v", only, st.Places)
 	}
 	tol := &tolerance{on: true, red: red}
 	if _, _, why := tol.fit(st, strings.Replace(page, "Join\" [level=1]", "Join us\" [level=1]", 1)); why != "" {
 		t.Errorf("a change elsewhere: %s", why)
 	}
-	twin := strings.Replace(page, "  - heading", "  - generic [ref=e7]:\n    - textbox \"Email\" [ref=e8]\n  - heading", 1)
-	if _, _, why := tol.fit(st, twin); !strings.Contains(why, "isn't where it was in its form") {
-		t.Errorf("a twin elsewhere: %q", why)
+	for name, twin := range map[string]string{
+		"above": strings.Replace(page, "  - heading", "  - generic [ref=e7]:\n    - textbox \"Email\" [ref=e8]\n  - heading", 1),
+		"below": page + "\n  - generic [ref=e7]:\n    - textbox \"Email\" [ref=e8]",
+	} {
+		if _, _, why := tol.fit(st, twin); !strings.Contains(why, "reads like another element of the page") {
+			t.Errorf("a twin %s: %q", name, why)
+		}
 	}
 }
 
