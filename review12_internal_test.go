@@ -1,8 +1,12 @@
 package pirn
 
 import (
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/heedle-ai/reed"
 )
 
 // Guards for the findings of the independent review of roadmap 12.2 and
@@ -178,5 +182,37 @@ func TestInv_OneEditInANumberIsNeverARename(t *testing.T) {
 		if c.found != (why == "" && len(found) == 1 && targets[0].Name == c.to) || !c.found && !strings.Contains(why, "number") {
 			t.Errorf("%q, now %q: %v %+v %q", c.from, c.to, targets, found, why)
 		}
+	}
+}
+
+// TestInv_TypingIsRefusedOnceItCouldNotBeHidden: a wheel keeps a bounded
+// number of runs typed (maxTyped). With no room left for another, a key
+// that edits (a character, Backspace, Delete) and a paste are refused
+// before they reach the browser (this wheel has none to reach), rather
+// than typed and left unhidden; a field tabbed through again takes no
+// room; and what was pasted is given with what was typed, to hide. (Review
+// of roadmap 12.3, finding 4: a run past the bound was dropped silently,
+// and shown.)
+func TestInv_TypingIsRefusedOnceItCouldNotBeHidden(t *testing.T) {
+	w := &Wheel{done: make(chan struct{})}
+	for i := 0; i < 3; i++ { // the same field's value, ended three times
+		w.cur, w.run = "hunter2!", []rune("r2!")
+		w.endRun()
+	}
+	if len(w.typed) != 1 {
+		t.Errorf("a field tabbed through again is kept %d times", len(w.typed))
+	}
+	for i := 0; len(w.typed)+2 <= maxTyped; i++ {
+		w.run = []rune(fmt.Sprintf("run-%d", i))
+		w.endRun()
+	}
+	for name, err := range map[string]error{"a character": w.Key("z"), "Backspace": w.Key("Backspace"), "Delete": w.Key("Delete"), "a paste": w.Paste("late")} {
+		if !errors.Is(err, reed.ErrInvalid) {
+			t.Errorf("%s with no room to hide it: %v", name, err)
+		}
+	}
+	w.pasted = []string{"a pasted line"}
+	if got := w.close(); len(got) != len(w.typed)+1 || got[0] != "hunter2!" || got[len(got)-1] != "a pasted line" {
+		t.Errorf("to hide: %d things", len(got))
 	}
 }
