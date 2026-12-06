@@ -239,3 +239,32 @@ func TestInv_PageRulesAreFixed(t *testing.T) {
 		}
 	}
 }
+
+// TestInv_TheCodeRuleReadsTheAnswerNotTheCode: the rule that stops a step
+// for a one-time code goes by the browser's answer, not by the code
+// Playwright MCP repeats after it, which spells "yes": on pages with no
+// field for a code the step is never stopped, and on the page with one it
+// is. (Roadmap 12.3; found by CI's first run of the container tests.)
+func TestInv_TheCodeRuleReadsTheAnswerNotTheCode(t *testing.T) {
+	run := func(t *testing.T) (pirn.ActResult, int) {
+		api := newActAPI(t, actTurn("tool_use", navigate), actTurn("tool_use", fillName), actTurn("tool_use", next), finished)
+		a, _ := newAct(t, api)
+		seen, _ := taker(t, &a, never, func(w *pirn.Wheel) { w.HandBack() })
+		res, err := a.Run(context.Background(), signUp)
+		if err != nil || res.Ended != pirn.EndedFinished {
+			t.Fatalf("%v %s: %s", err, res.Ended, did(res))
+		}
+		return res, len(*seen)
+	}
+	t.Run("no field for a code", func(t *testing.T) {
+		if res, stopped := run(t); stopped != 0 || len(res.HandOvers) != 0 {
+			t.Errorf("stopped %d times with no field for a code: %s", stopped, did(res))
+		}
+	})
+	t.Run("a field for a code on the second page", func(t *testing.T) {
+		t.Setenv("FAKE_OTP_ATTR", "1")
+		if res, stopped := run(t); stopped != 1 || len(res.HandOvers) != 1 || res.HandOvers[0].Rule != pirn.RuleCode {
+			t.Errorf("stopped %d times, hand-overs %+v: %s", stopped, res.HandOvers, did(res))
+		}
+	})
+}

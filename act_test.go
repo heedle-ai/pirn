@@ -200,7 +200,9 @@ func fakeBrowser() *mcp.Server {
 			if os.Getenv("FAKE_OTP_ATTR") != "" && strings.HasSuffix(page, "/2") {
 				answer = "yes"
 			}
-			return text(fmt.Sprintf("### Result\n%q\n", answer)), nil, nil
+			// As Playwright MCP answers: the result, then the code it ran,
+			// which spells both words.
+			return text(fmt.Sprintf("### Result\n%q\n### Ran Playwright code\n```js\nawait (%s)(page);\n```\n", answer, code)), nil, nil
 		case reed.PersonJS:
 			return text("### Result\n\"yours\"\n"), nil, nil
 		case reed.PersonDoneJS:

@@ -113,10 +113,20 @@ func stopRule(ctx context.Context, cs *mcp.ClientSession, quiet string) string {
 	if r := pageRule(snap); r != "" {
 		return r
 	}
-	if !cardField.MatchString(snap) && runHold(ctx, cs, reed.CodeFieldJS, `"yes"`) {
+	if !cardField.MatchString(snap) && showsCodeField(ctx, cs) {
 		return RuleCode
 	}
 	return ""
+}
+
+// showsCodeField asks the browser whether the page shows a field for a one-time
+// code (reed's CodeFieldJS), and reads reed.CodeField's word on the answer:
+// the answer's result alone, never the code Playwright MCP repeats after it.
+func showsCodeField(ctx context.Context, cs *mcp.ClientSession) bool {
+	cctx, cancel := context.WithTimeout(ctx, ActionTimeout)
+	defer cancel()
+	r, err := cs.CallTool(cctx, &mcp.CallToolParams{Name: "browser_run_code_unsafe", Arguments: map[string]any{"code": reed.CodeFieldJS}})
+	return err == nil && !r.IsError && reed.CodeField(contentText(r.Content))
 }
 
 // unchanged says whether the page is the one a person last handed back.
