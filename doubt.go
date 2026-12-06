@@ -8,6 +8,7 @@ package pirn
 import (
 	"fmt"
 	"strings"
+	"unicode"
 )
 
 // alike says why the element l names can't be told from another that
@@ -48,4 +49,26 @@ func alone(snapshot string, l Locator, red redactor) bool {
 		}
 	}
 	return n == 1
+}
+
+// unsure says why a name one edit from the recorded one (a and b, folded)
+// may still be another element's, or "". One edit is a typo mended, a
+// colon or a hyphen; but in a number it is another date, size or amount
+// ("Deliver on 12 May" and "Deliver on 19 May", "Tip 10%" and "Tip 20%"),
+// so a name with a digit in it is never found again by an edit; and in a
+// word of a letter or two it is another row, seat or title ("Row A" and
+// "Row B", "Mr Smith" and "Mrs Smith"), so the edit must be at most one
+// RefindShare-th of the word it falls in, as it must be of the whole name
+// (review of roadmap 12, finding 3).
+func unsure(a, b string) string {
+	if strings.IndexFunc(a+b, unicode.IsDigit) >= 0 {
+		return "has a number in it, or the recorded name has, and one edit in a number makes another date, size or amount"
+	}
+	wa, wb := strings.Fields(a), strings.Fields(b)
+	for i := 0; len(wa) == len(wb) && i < len(wa); i++ {
+		if wa[i] != wb[i] && RefindShare > max(len([]rune(wa[i])), len([]rune(wb[i]))) {
+			return fmt.Sprintf("differs from the recorded name in a word too short for one edit (%q)", wb[i])
+		}
+	}
+	return ""
 }

@@ -134,3 +134,49 @@ func TestInv_AFieldWithItsOwnButtonIsStillInItsForm(t *testing.T) {
 		t.Errorf("the headline reworded: %s", why)
 	}
 }
+
+// TestInv_OneEditInANumberIsNeverARename: one edit makes a typo mended, a
+// colon, a hyphen; in a number it makes another date, size or amount, and
+// in a word of a letter or two another row, seat or plan. So an element
+// is never found again from or to a name with a digit in it, unless the
+// names differ in case or spacing alone; nor when the one edit falls in a
+// word too short for it (the edit is at most one RefindShare-th of the
+// word, as of the name). The radio "Deliver on 12 May" gone and "Deliver
+// on 19 May" in its place hands over, the action run on nothing; "Collect
+// in store", now "Collect in-store", is still found. (Review of roadmap
+// 12.2, finding 3.)
+func TestInv_OneEditInANumberIsNeverARename(t *testing.T) {
+	for _, c := range []struct {
+		a, b string
+		ok   bool
+	}{
+		{"Deliver on 12 May", "Deliver on 19 May", false}, {"Size 8", "Size 9", false}, {"Tip 10%", "Tip 20%", false}, {"Size 1", "Size 10", false},
+		{"Pay in 3 months", "Pay in 6 months", false}, {"Year 2026", "Year 2027", false}, {"Address line 1", "Address line 1:", false}, {"Ends 21:00", "Ends 12:00", false},
+		{"Row A", "Row B", false}, {"Plan A", "Plan B", false}, {"Size S", "Size M", false}, {"Mr Smith", "Mrs Smith", false}, {"Gate C", "Gate CC", false},
+		{"Collect in store", "Collect in-store", true}, {"Email", "E-mail", true}, {"ZIP", "ZIP:", true}, {"Your name", "Your name:", true}, {"Adress line", "Address line", true},
+	} {
+		if got := unsure(fold(c.a), fold(c.b)) == ""; got != c.ok {
+			t.Errorf("%q, now %q: may be found again %v", c.a, c.b, got)
+		}
+	}
+	page := `- generic [ref=e1]:
+  - heading "Delivery" [level=1] [ref=e2]
+  - generic [ref=e3]:
+    - radio "Deliver on 12 May" [ref=e4]
+    - radio "Collect in store" [ref=e5]
+    - textbox "Notes" [ref=e6]
+    - button "Continue" [ref=e7]`
+	red := newRedactor(nil)
+	tol := &tolerance{on: true, red: red}
+	for _, c := range []struct {
+		ref, from, to string
+		found         bool
+	}{{"e4", "Deliver on 12 May", "Deliver on 19 May", false}, {"e5", "Collect in store", "Collect in-store", true}, {"e4", "Deliver on 12 May", "DELIVER ON 12 MAY", true}} {
+		l, _ := locatorOf(page, c.ref, red)
+		st := near(ScriptStep{Tool: "browser_click", Targets: []Locator{l}}, []byte(`{"target":"`+c.ref+`"}`), page, red)
+		targets, found, why := tol.fit(st, strings.Replace(page, c.from, c.to, 1))
+		if c.found != (why == "" && len(found) == 1 && targets[0].Name == c.to) || !c.found && !strings.Contains(why, "number") {
+			t.Errorf("%q, now %q: %v %+v %q", c.from, c.to, targets, found, why)
+		}
+	}
+}

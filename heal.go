@@ -846,6 +846,8 @@ func (t *tolerance) refind(lines []string, snap string, old Locator, rec []strin
 		return no("%q and %q are both too close to its name to tell apart", best.name, next.name)
 	case secretName.MatchString(best.name):
 		return no("%q is named for a password, a code or a card", best.name)
+	case best.d > 0 && unsure(a, fold(best.name)) != "": // doubt.go
+		return no("%q %s", best.name, unsure(a, fold(best.name)))
 	}
 	m := refMark.FindStringSubmatch(lines[best.at])
 	if m == nil || taken[m[1]] {
