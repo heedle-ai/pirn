@@ -68,6 +68,7 @@ func TestInv_OnlyTheSDKTalksToClaude(t *testing.T) {
 				"hand.go":      {"crypto/rand", "unicode"},                                                            // a running step's ID, for a person to ask its wheel by, and the bound on their word for Claude (roadmap 12.3)
 				"rules.go":     {"github.com/modelcontextprotocol/go-sdk/mcp"},                                        // reading the page a rule stops a step on (roadmap 12.3)
 				"doubt.go":     {"unicode"},                                                                           // a digit in a name a replay won't find again (review of roadmap 12)
+				"through.go":   {"github.com/modelcontextprotocol/go-sdk/mcp"},                                        // reading the page a person left a replay on (roadmap 12.3)
 			}
 			if !allowed[p] && !slices.Contains(except[f], p) {
 				bad = append(bad, f+": "+p)

@@ -74,8 +74,13 @@ func TestInv_RulesStopForAPerson(t *testing.T) {
 			}
 			over := len(strings.Fields(c.did)) - 2
 			if len(res.HandOvers) != 1 || res.HandOvers[0] != (pirn.HandOver{By: pirn.ByRule, Rule: c.rule, Reason: reason, Call: over, Ended: pirn.HandOverBack}) ||
-				res.Calls[over].Input != `{"by":"rule","rule":"`+c.rule+`"}` || len(res.Script) != 0 {
+				res.Calls[over].Input != `{"by":"rule","rule":"`+c.rule+`"}` {
 				t.Errorf("hand-overs %+v, call %s", res.HandOvers, res.Calls[over].Input)
+			}
+			// The script goes on through it, as a person's part that names
+			// the rule and nothing the person did (roadmap 12.3, through.go).
+			if n := len(res.Script); n == 0 || res.Script[n-1].Tool != pirn.HandOverCall || res.Script[n-1].Input != `{"by":"rule","rule":"`+c.rule+`"}` || len(res.Script[n-1].AfterSHA) != 64 {
+				t.Errorf("script %+v", res.Script)
 			}
 			roundTrip(t, res)
 			sent, _ := json.Marshal(api.reqs)
@@ -107,7 +112,7 @@ func TestInv_RulesStopForAPerson(t *testing.T) {
 	if err != nil || res.Ended != pirn.EndedFinished || len(*seen) != 1 || (*seen)[0].Rule != pirn.RuleCode {
 		t.Fatalf("%v %s %+v: %s", err, res.Ended, *seen, did(res))
 	}
-	if rp := res.Replay; rp == nil || !rp.HandedOver || rp.Replayed != 4 || rp.At != 4 || !strings.Contains(rp.Why, "a person had the wheel after the last action") || len(res.Script) != 0 {
+	if rp := res.Replay; rp == nil || !rp.HandedOver || rp.Replayed != 4 || rp.At != 4 || !strings.Contains(rp.Why, "a person had the wheel after the last action") || len(res.Script) != 5 || res.Script[4].Tool != pirn.HandOverCall {
 		t.Errorf("replay %+v, script %d", rp, len(res.Script))
 	}
 	if first, _ := json.Marshal(api.reqs[0]); !strings.Contains(string(first), "replayed all 4 actions") || !strings.Contains(string(first), "stopped for the person by itself") {
