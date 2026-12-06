@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/heedle-ai/pirn"
 	"github.com/heedle-ai/reed"
@@ -169,5 +170,38 @@ func TestInv_APasswordPageHandedBackStopsNothingAgain(t *testing.T) {
 	out, _ := json.Marshal(res)
 	if strings.Contains(codes(t, b), "browser_type") || strings.Contains(string(out), "hunter2") {
 		t.Errorf("a refused action ran or was kept: %s", codes(t, b))
+	}
+}
+
+// TestInv_WorkAfterAHandOverCountsAgainstTheBudget: a step's budget
+// stands still only while it waits for the person. Once they hand back,
+// or the wait runs out, what the step does to take the browser back
+// (reading what they typed, closing the hold) is its own work again: a
+// browser slow to answer there uses the budget up, and the step ends as
+// timed out, with its record, rather than running on past a timeout that
+// allows for the waits alone. (Review of roadmap 12.3, finding 8: that
+// work ran with the budget paused, up to minutes at each of six
+// hand-overs, against five minutes of slack in ActOptions.)
+func TestInv_WorkAfterAHandOverCountsAgainstTheBudget(t *testing.T) {
+	t.Setenv("FAKE_SLOW_TYPED", "3000")
+	api := newActAPI(t, actTurn("tool_use", navigate), actTurn("tool_use", askPerson), actTurn("tool_use", look), finished)
+	a, _ := newAct(t, api)
+	a.Budget = 2 * time.Second
+	driver(t, &a, func(w *pirn.Wheel) {
+		time.Sleep(time.Second) // the wait for the person isn't the step's work
+		w.HandBack()
+	})
+	res, err := a.Run(context.Background(), signUp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Ended != pirn.EndedTimeout || len(res.HandOvers) != 1 || res.HandOvers[0].Ended != pirn.HandOverBack {
+		t.Errorf("three seconds of work after a hand-over, on a budget of two: ended %s: %s", res.Ended, did(res))
+	}
+	// The arithmetic the step's timeout rests on: beyond the budget and the
+	// waits, at most one hand-over's close-out and the step's own last
+	// readings, each one browser call's time.
+	if slack := pirn.ActOptions.Timeout - pirn.ActBudget - (pirn.MaxConfirmations+pirn.MaxHandOvers+pirn.MaxTakes)*pirn.ConfirmTimeout; slack < 4*pirn.ActionTimeout+reed.PersonWindow {
+		t.Errorf("the timeout leaves %v beyond the budget and the waits", slack)
 	}
 }

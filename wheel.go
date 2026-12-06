@@ -383,7 +383,6 @@ func (a Act) takeWheel(ctx context.Context, bud *budget, cs *mcp.ClientSession, 
 	defer a.Wheels.remove(w)
 	res.Wheel = &w.ActWheel
 	bud.pause()
-	defer bud.resume()
 	beat()
 	wctx, cancel := context.WithTimeout(ctx, a.confirmWithin())
 	defer cancel()
@@ -402,12 +401,19 @@ wait:
 			beat() // still waiting: not a hung step
 		}
 	}
+	// The wait is over: taking the browser back is the step's own work, on
+	// its budget again, and its two calls share one call's time, so no
+	// hand-over outlasts its wait by more than the step's timeout allows
+	// for (ActOptions; review of roadmap 12, finding 8).
+	bud.resume()
 	typed = w.close()
 	res.Wheel = nil
+	back, cancelBack := context.WithTimeout(context.WithoutCancel(ctx), ActionTimeout)
+	defer cancelBack()
 	// What the typed fields hold now, however it was typed (review 52: a
 	// typo fixed with an arrow key split the runs), kept in memory only.
-	typed = append(typed, typedValues(context.WithoutCancel(ctx), cs)...)
-	sent, ok := personDone(context.WithoutCancel(ctx), cs)
+	typed = append(typed, typedValues(back, cs)...)
+	sent, ok := personDone(back, cs)
 	if !ok {
 		// The hold closes by itself PersonWindow after their last input:
 		// wait that out before Claude acts again (review 52).
