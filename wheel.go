@@ -330,8 +330,8 @@ func (w *Wheel) Frame() reed.Frame {
 func (w *Wheel) HandBack() {
 	w.mu.Lock()
 	w.closed = true
+	w.once.Do(func() { close(w.done) }) // before the wheel is let go: the step, closing it, sees the hand back
 	w.mu.Unlock()
-	w.once.Do(func() { close(w.done) })
 }
 
 // close ends the person's driving: no input runs after it, and it gives
@@ -408,6 +408,15 @@ wait:
 	bud.resume()
 	typed = w.close()
 	res.Wheel = nil
+	// No hand back is taken after close. One the wheel took just as the
+	// wait ran out counts: what the person was answered is what the record
+	// says (review of roadmap 12, finding 9).
+	select {
+	case <-w.done:
+		handed = true
+	default:
+		handed = handed || w.finished() || w.word() != ""
+	}
 	back, cancelBack := context.WithTimeout(context.WithoutCancel(ctx), ActionTimeout)
 	defer cancelBack()
 	// What the typed fields hold now, however it was typed (review 52: a
