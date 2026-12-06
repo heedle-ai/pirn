@@ -1,0 +1,94 @@
+package pirn
+
+import (
+	"strings"
+	"testing"
+)
+
+// Guards for the findings of the independent review of roadmap 12.2 and
+// 12.3 (rule 8), on outlines written here. Those that need a whole act
+// step are in review12_test.go.
+
+// basket is a page of rows that read alike: each a quantity and a button.
+const basket = `- generic [ref=e1]:
+  - heading "Basket" [level=1] [ref=e2]
+  - generic [ref=e3]:
+    - text: Tea
+  - generic [ref=e4]:
+    - spinbutton "Quantity" [ref=e5]
+    - button "Update" [ref=e6]
+  - generic [ref=e7]:
+    - text: Coffee
+  - generic [ref=e8]:
+    - spinbutton "Quantity" [ref=e9]
+    - button "Update" [ref=e10]`
+
+// TestInv_ATolerantReplayNeverChoosesAmongElementsThatReadAlike: an
+// element found by role and name is the one recorded only if no other on
+// the page reads the same. In a basket of two rows, each a "Quantity" and
+// an "Update", a row listed first moves the count onto another row whose
+// block is line for line the recorded one; a row gone leaves the other
+// row's element alone under the recorded name. So a step on an element
+// that isn't the only one of its role and name keeps no form and replays
+// only exactly; and a script that kept one all the same (recorded before
+// this guard) is handed over: when the locator counts, when the recorded
+// page had another, when the page has another now. (Review of roadmap
+// 12.2, finding 1.)
+func TestInv_ATolerantReplayNeverChoosesAmongElementsThatReadAlike(t *testing.T) {
+	red := newRedactor(nil)
+	tol := &tolerance{on: true, red: red}
+	// As recorded from now on: no form is kept, for either row.
+	for _, ref := range []string{"e5", "e9", "e6"} {
+		l, _ := locatorOf(basket, ref, red)
+		if st := near(ScriptStep{Tool: "browser_type", Targets: []Locator{l}}, []byte(`{"target":"`+ref+`"}`), basket, red); len(st.Places)+len(st.Regions) != 0 {
+			t.Errorf("%s, one of two that read alike, kept its form: %+v", ref, st.Places)
+		}
+	}
+	// As a script recorded before this guard kept it.
+	kept := func(page, ref string, line int) ScriptStep {
+		l, ok := locatorOf(page, ref, red)
+		lines := strings.Split(page, "\n")
+		at, _ := lineOfRef(lines, ref)
+		text, _ := regionText(lines[at-line:at-line+3], red)
+		st, _ := scriptStepFor(page, l, red)
+		st.Regions, st.Places = []Region{{Text: text, SHA: sha(text)}}, []Place{{Region: 0, Line: line}}
+		if !ok || !validNear(st) {
+			t.Fatalf("%s: %+v", ref, st)
+		}
+		return st
+	}
+	milk := "  - generic [ref=e20]:\n    - text: Milk\n  - generic [ref=e21]:\n    - spinbutton \"Quantity\" [ref=e22]\n    - button \"Update\" [ref=e23]\n  - generic [ref=e3]:"
+	teaGone := strings.Replace(basket, "  - generic [ref=e3]:\n    - text: Tea\n  - generic [ref=e4]:\n    - spinbutton \"Quantity\" [ref=e5]\n    - button \"Update\" [ref=e6]\n", "", 1)
+	one := strings.Replace(teaGone, "Coffee", "Tea", 1) // a basket of one row
+	for name, c := range map[string]struct {
+		st       ScriptStep
+		now, why string
+	}{
+		"a row listed first: the count lands on another row":    {kept(basket, "e9", 1), strings.Replace(basket, "  - generic [ref=e3]:", milk, 1), "read like another"},
+		"the first row gone: the other is alone under its name": {kept(basket, "e5", 1), teaGone, "read like another"},
+		"a second row appears beside the only one":              {kept(one, "e9", 1), strings.Replace(one, "  - generic [ref=e7]:", milk[:strings.LastIndex(milk, "\n")]+"\n  - generic [ref=e7]:", 1), "reads like another"},
+		"the second row gone":                                   {kept(basket, "e9", 1), basket[:strings.Index(basket, "\n  - generic [ref=e7]:")], "read like another"},
+	} {
+		targets, _, why := tol.fit(c.st, c.now)
+		if !strings.Contains(why, c.why) {
+			ref := ""
+			if len(targets) > 0 {
+				ref, _ = refOf(c.now, targets[0], red)
+			}
+			t.Errorf("%s: tolerated, on %s (%q)", name, ref, why)
+		}
+	}
+	// The only one of its role and name, then and now: a change elsewhere
+	// is carried on over, as before.
+	st := kept(one, "e9", 1)
+	if _, _, why := tol.fit(st, strings.Replace(one, `"Basket"`, `"Your basket"`, 1)); why != "" {
+		t.Errorf("the only one of its name, the headline reworded: %s", why)
+	}
+}
+
+// scriptStepFor is a step typing into the element l finds on page, with
+// the outline a script keeps.
+func scriptStepFor(page string, l Locator, red redactor) (ScriptStep, bool) {
+	outline := red.text(outlineOf(page))
+	return ScriptStep{Tool: "browser_type", Input: `{"target":"@0"}`, Targets: []Locator{l}, Outline: clip(outline, MaxOutline), OutlineSHA: sha(outline)}, true
+}
