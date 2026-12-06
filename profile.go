@@ -231,16 +231,29 @@ func (r redactor) result(res *ActResult) {
 	}
 	for i := range res.Script {
 		st := &res.Script[i]
-		st.Input, st.Outline = r.text(st.Input), r.text(st.Outline)
+		st.Input, st.Outline, st.After = r.text(st.Input), r.text(st.Outline), r.text(st.After)
+		for j := range st.Regions { // kept through a hand-over (roadmap 12.3): what was typed there is hidden here too
+			st.Regions[j].Text = r.text(st.Regions[j].Text)
+		}
 		for j := range st.Targets {
 			st.Targets[j].Name = r.text(st.Targets[j].Name)
 		}
 	}
 	if res.Replay != nil {
 		res.Replay.Why = r.text(res.Replay.Why)
+		for i := range res.Replay.Tolerated { // roadmap 12.2
+			tol := &res.Replay.Tolerated[i]
+			tol.Changed = r.text(tol.Changed)
+			for j := range tol.Refound {
+				tol.Refound[j].From.Name, tol.Refound[j].To.Name = r.text(tol.Refound[j].From.Name), r.text(tol.Refound[j].To.Name)
+			}
+		}
 	}
 	for i := range res.Held {
 		res.Held[i] = r.text(res.Held[i])
+	}
+	for i := range res.HandOvers {
+		res.HandOvers[i].Reason = r.text(res.HandOvers[i].Reason)
 	}
 	for i := range res.SentByYou {
 		res.SentByYou[i] = r.text(res.SentByYou[i])
