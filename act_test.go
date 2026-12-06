@@ -209,6 +209,11 @@ func fakeBrowser() *mcp.Server {
 			}
 			return text("### Result\n{\"sent\":[\"POST https://forms.example.org/volunteer/signin\"],\"total\":1}\n"), nil, nil
 		case reed.TypedJS:
+			// With $FAKE_SLOW_TYPED, reading them takes that many
+			// milliseconds (review of roadmap 12, finding 8).
+			if ms, _ := strconv.Atoi(os.Getenv("FAKE_SLOW_TYPED")); ms > 0 {
+				time.Sleep(time.Duration(ms) * time.Millisecond)
+			}
 			// With $FAKE_TYPED, what the fields typed into hold at hand-back.
 			v, _ := json.Marshal(strings.Split(os.Getenv("FAKE_TYPED"), "\n"))
 			if os.Getenv("FAKE_TYPED") == "" {
