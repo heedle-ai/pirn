@@ -45,6 +45,11 @@ const (
 	MinTyped         = 4
 	// maxTyped bounds the runs a wheel keeps, and each run's length.
 	maxTyped, maxRun = 200, reed.MaxTypedValue
+	// maxPasted bounds what a wheel keeps of what was pasted, each paste
+	// whole and line by line: apart from the runs typed, so that no paste
+	// takes the room of what is typed after it (review of roadmap 12,
+	// finding 4).
+	maxPasted = 200
 )
 
 // ActAskPersonRule is added to every act step's system prompt.
@@ -121,6 +126,7 @@ type Wheel struct {
 	run     []rune
 	cur     string // the value of the field being typed into, as read
 	typed   []string
+	pasted  []string // what was pasted, whole and line by line
 	frame   reed.Frame
 	frameAt time.Time
 	done    chan struct{}
@@ -152,7 +158,10 @@ func (w *Wheel) Key(key string) error {
 	if err != nil {
 		return err
 	}
-	return w.input(js, func(answer string) {
+	// A key that edits starts or goes on with a run: with no room left to
+	// keep one, it is refused rather than typed and not hidden.
+	edits := utf8.RuneCountInString(key) == 1 || key == "Backspace" || key == "Delete"
+	return w.inputIf(func() bool { return !edits || w.room(0) }, js, func(answer string) {
 		// The field's value before and after the key, as reed's KeyJS
 		// reads it: what is hidden is what the field holds, however it was
 		// typed (review 52); the keys typed are kept too, for a field that
@@ -197,22 +206,27 @@ func (w *Wheel) Scroll(x, y, dx, dy int) error {
 // typed by them, so kept, in this process only, and hidden wherever it
 // would show later, as what they type is: the value the field holds
 // before and after, and the text itself, whole and line by line, in case
-// the field can't be read back or the page shows a line of it alone.
+// the field can't be read back or the page shows a line of it alone. A
+// paste with more lines than the wheel can still keep (maxPasted, with
+// the text whole) is refused before it reaches the browser: nothing is
+// pasted that wouldn't be hidden.
 func (w *Wheel) Paste(text string) error {
 	js, err := reed.PasteJS(text)
 	if err != nil {
 		return err
 	}
-	return w.input(js, func(answer string) {
+	var lines []string
+	for _, t := range append([]string{text}, strings.Split(text, "\n")...) {
+		if t = clip(strings.TrimSpace(t), maxRun); t != "" && !has(lines, t) {
+			lines = append(lines, t)
+		}
+	}
+	return w.inputIf(func() bool { return w.room(len(lines)) }, js, func(answer string) {
 		var v struct{ Before, After *string }
 		if i := strings.IndexByte(answer, '{'); i >= 0 {
 			json.NewDecoder(strings.NewReader(answer[i:])).Decode(&v)
 		}
-		for _, t := range append([]string{text}, strings.Split(text, "\n")...) {
-			if t = strings.TrimSpace(t); t != "" && len(w.typed) < maxTyped {
-				w.typed = append(w.typed, clip(t, maxRun))
-			}
-		}
+		w.pasted = append(w.pasted, lines...)
 		for _, f := range []*string{v.Before, v.After} {
 			if f != nil && *f != "" {
 				w.cur = clip(*f, maxRun)
@@ -224,10 +238,37 @@ func (w *Wheel) Paste(text string) error {
 // input runs one input in the browser, while the step waits for the
 // person, then takes a frame (masked) for them to see.
 func (w *Wheel) input(js string, after func(answer string)) error {
+	return w.inputIf(func() bool { return true }, js, after)
+}
+
+// room says whether the wheel can still keep a run typed, and lines more
+// of a paste; w.mu is held. A run ends as at most two things to hide: the
+// field's value, and the keys typed if they aren't all in it.
+func (w *Wheel) room(lines int) bool {
+	return len(w.typed)+2 <= maxTyped && len(w.pasted)+lines <= maxPasted
+}
+
+// has says whether list has t.
+func has(list []string, t string) bool {
+	for _, x := range list {
+		if x == t {
+			return true
+		}
+	}
+	return false
+}
+
+// inputIf is input, if ok says so once the wheel is held: an input the
+// wheel couldn't hide afterwards is refused as one a person can't send
+// here, and reaches no browser.
+func (w *Wheel) inputIf(ok func() bool, js string, after func(answer string)) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed {
 		return ErrNotWaiting
+	}
+	if !ok() {
+		return fmt.Errorf("%w: more than one hand-over can hide: hand back first", reed.ErrInvalid)
 	}
 	cctx, cancel := context.WithTimeout(w.ctx, ActionTimeout)
 	defer cancel()
@@ -264,7 +305,7 @@ func (w *Wheel) endRun() {
 		if i == 1 && w.cur != "" && strings.Contains(w.cur, run) {
 			continue // all read already
 		}
-		if t != "" && len(w.typed) < maxTyped {
+		if t != "" && len(w.typed) < maxTyped && !has(w.typed, t) { // once each: tabbing through a field again fills nothing
 			w.typed = append(w.typed, t)
 		}
 	}
@@ -289,8 +330,8 @@ func (w *Wheel) Frame() reed.Frame {
 func (w *Wheel) HandBack() {
 	w.mu.Lock()
 	w.closed = true
+	w.once.Do(func() { close(w.done) }) // before the wheel is let go: the step, closing it, sees the hand back
 	w.mu.Unlock()
-	w.once.Do(func() { close(w.done) })
 }
 
 // close ends the person's driving: no input runs after it, and it gives
@@ -300,7 +341,7 @@ func (w *Wheel) close() []string {
 	defer w.mu.Unlock()
 	w.closed = true
 	w.endRun()
-	return w.typed
+	return append(append([]string(nil), w.typed...), w.pasted...)
 }
 
 // takeWheel hands the browser to a person, for the hand-over h: Claude's
@@ -342,7 +383,6 @@ func (a Act) takeWheel(ctx context.Context, bud *budget, cs *mcp.ClientSession, 
 	defer a.Wheels.remove(w)
 	res.Wheel = &w.ActWheel
 	bud.pause()
-	defer bud.resume()
 	beat()
 	wctx, cancel := context.WithTimeout(ctx, a.confirmWithin())
 	defer cancel()
@@ -361,12 +401,28 @@ wait:
 			beat() // still waiting: not a hung step
 		}
 	}
+	// The wait is over: taking the browser back is the step's own work, on
+	// its budget again, and its two calls share one call's time, so no
+	// hand-over outlasts its wait by more than the step's timeout allows
+	// for (ActOptions; review of roadmap 12, finding 8).
+	bud.resume()
 	typed = w.close()
 	res.Wheel = nil
+	// No hand back is taken after close. One the wheel took just as the
+	// wait ran out counts: what the person was answered is what the record
+	// says (review of roadmap 12, finding 9).
+	select {
+	case <-w.done:
+		handed = true
+	default:
+		handed = handed || w.finished() || w.word() != ""
+	}
+	back, cancelBack := context.WithTimeout(context.WithoutCancel(ctx), ActionTimeout)
+	defer cancelBack()
 	// What the typed fields hold now, however it was typed (review 52: a
 	// typo fixed with an arrow key split the runs), kept in memory only.
-	typed = append(typed, typedValues(context.WithoutCancel(ctx), cs)...)
-	sent, ok := personDone(context.WithoutCancel(ctx), cs)
+	typed = append(typed, typedValues(back, cs)...)
+	sent, ok := personDone(back, cs)
 	if !ok {
 		// The hold closes by itself PersonWindow after their last input:
 		// wait that out before Claude acts again (review 52).
