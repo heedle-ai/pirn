@@ -382,6 +382,9 @@ func (h HandOver) told(within time.Duration, snapshot func() string, sent []stri
 		return "The step was stopped while it waited for the person."
 	case h.Ended == HandOverFinished:
 		return "The person said they had finished the task themselves: the step ended here, and Claude wasn't asked again."
+	case h.By == ByRule && h.Rule == RuleHumanCheck && h.Ended == HandOverNoOne:
+		// The one rule read from a page's words alone: Claude looks before it stops (review of roadmap 12, finding 5).
+		return fmt.Sprintf("This step stopped for the person by itself (%s), and no one took the wheel within %s. Read the page with browser_snapshot: if it is still a check that you're human, stop and say what the person needs to do; if it isn't, carry on with the task.", h.Reason, within)
 	case h.By == ByRule && h.Ended == HandOverNoOne:
 		return fmt.Sprintf("This step stopped for the person by itself (%s), and no one took the wheel within %s. Stop and say what the person needs to do.", h.Reason, within)
 	case h.By == ByRule:
