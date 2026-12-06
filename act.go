@@ -414,18 +414,28 @@ func (a Act) Run(ctx context.Context, q ActQuestion) (ActResult, error) {
 	// asked (roadmaps 9.10 and 12.3): opened says whether they had it. A
 	// yes waiting for its click is cancelled first, so no pause falls
 	// between a confirmed send and its click. What a person did can't be
-	// replayed, so the step keeps no script. It returns what Claude is
+	// replayed and is never in the script: a hand-over the step asked for
+	// keeps only that a person acted here, why, and the page they left
+	// (through.go); any other ends the script. It returns what Claude is
 	// told and the hand-over as recorded.
 	handOver := func(h HandOver, input string, replayed bool) (string, HandOver) {
 		wasArmed := armed
 		armed = nil
+		before := ""
+		if scriptable && h.By != ByPerson {
+			// The page the person is asked for on, hidden as it is now: a
+			// replay checks it before they type anything.
+			before = red.text(outlineOf(pageSnapshot(lctx, cs)))
+		}
 		call := ActCall{Tool: h.call(), Input: input, Replayed: replayed}
 		o, typed, sent := a.takeWheel(ctx, bud, cs, red.text, &h, &handovers, tk, q, &res, &frame, beat, len(secrets))
 		if h.By != ByClaude && h.Ended == "" {
 			armed = wasArmed // no page to drive yet: nothing happened
 			return o, h
 		}
-		scriptable, res.Script = false, []ScriptStep{}
+		if !h.keepsScript() || before == "" {
+			scriptable, res.Script = false, []ScriptStep{}
+		}
 		if len(typed) > 0 {
 			red = red.withTyped(typed) // hidden from here on, everywhere
 		}
@@ -438,6 +448,11 @@ func (a Act) Run(ctx context.Context, q ActQuestion) (ActResult, error) {
 		if h.Ended != "" {
 			snap := pageSnapshot(lctx, cs)
 			quiet = sha(outlineOf(snap)) // the page they left: no rule stops the step on it again until it changes
+			if scriptable && snap != "" {
+				res.Script = append(res.Script, personPart(h, before, snap, red, replayed))
+			} else {
+				scriptable, res.Script = false, []ScriptStep{}
+			}
 			o = h.told(a.confirmWithin(), func() string { return red.text(snap) }, sent)
 			if wasArmed != nil {
 				o += "\n" + yesCancelled
@@ -532,6 +547,13 @@ func (a Act) Run(ctx context.Context, q ActQuestion) (ActResult, error) {
 			res.Calls = append(res.Calls, ActCall{Tool: strings.TrimPrefix(b.Name, actConnector+"__"), Input: in, Output: notRunTaken, IsError: true, Replayed: replayed})
 			beat()
 			return red.text(notRunTaken + "\n" + out), true, personTook
+		case b.Name == HandOverCall && replayed:
+			// A replay asks for the person where its script says a rule did
+			// (through.go): the same hand-over, counted with the others.
+			if !ruled(partRule(b.Input), true, &out) {
+				out = notAskedAgain
+			}
+			return red.text(out), true, confirmAgain
 		case b.Name == AskPersonTool:
 			// Claude asks for a person (roadmap 9.10).
 			var in struct {
@@ -670,7 +692,7 @@ func (a Act) Run(ctx context.Context, q ActQuestion) (ActResult, error) {
 	handover := ""
 	done := false // the replay did the whole script: Claude isn't asked
 	if a.Script != nil && !q.NoReplay {
-		handover, done = a.replay(ctx, lctx, cs, q, &res, red, do)
+		handover, done = a.replay(ctx, lctx, cs, q, &res, &red, do)
 	}
 	if done {
 		res.Turns = 0
@@ -1145,7 +1167,7 @@ func fitAct(res *ActResult) {
 	// Then the script's outlines as text (each is still matched by its
 	// SHA-256), and last the script itself: the next run asks Claude.
 	for i := 0; i < len(res.Script) && size() > MaxResult; i++ {
-		res.Script[i].Outline = ""
+		res.Script[i].Outline, res.Script[i].After = "", ""
 	}
 	if size() > MaxResult {
 		res.Script = []ScriptStep{}
