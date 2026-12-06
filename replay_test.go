@@ -329,13 +329,19 @@ func TestInv_ScriptsAreStrict(t *testing.T) {
 // run replaying the first's script does exactly its actions, asks Claude
 // nothing, and records the same script: script(replay(s)) = s. It holds
 // for an exact replay, the default, and for a tolerant one (roadmap 12.2),
-// whose steps also keep the form each element sat in.
+// whose steps also keep the form each element sat in. And it holds through
+// a hand-over (roadmap 12.3): where the script has a person's part,
+// because Claude or a rule asked for one, the replay asks for the person
+// at the same point with the same reason and, when they leave the page
+// the script kept, carries on; what they do is no part of the script, so
+// the law holds whatever they type (replayReproducesThroughAHandOver).
 func TestLaw_ReplayReproducesItsScript(t *testing.T) {
 	t.Run("exact", func(t *testing.T) { replayReproducesItsScript(t, signUp, 12, false) })
 	t.Run("tolerant", func(t *testing.T) {
 		servePage(t, volunteer)
 		replayReproducesItsScript(t, tolerantSignUp, 7, true)
 	})
+	t.Run("through a hand-over", replayReproducesThroughAHandOver)
 }
 
 // replayReproducesItsScript is the law for q's kind of replay, on n random

@@ -67,6 +67,7 @@ func TestInv_OnlyTheSDKTalksToClaude(t *testing.T) {
 				"heal.go":      {"github.com/heedle-ai/sley", "github.com/modelcontextprotocol/go-sdk/mcp"},           // where a page differs: heedle-ai's matching kernel, standard library only; and asking the browser for a password field (roadmap 12.2)
 				"hand.go":      {"crypto/rand", "unicode"},                                                            // a running step's ID, for a person to ask its wheel by, and the bound on their word for Claude (roadmap 12.3)
 				"rules.go":     {"github.com/modelcontextprotocol/go-sdk/mcp"},                                        // reading the page a rule stops a step on (roadmap 12.3)
+				"through.go":   {"github.com/modelcontextprotocol/go-sdk/mcp"},                                        // reading the page a person left a replay on (roadmap 12.3)
 			}
 			if !allowed[p] && !slices.Contains(except[f], p) {
 				bad = append(bad, f+": "+p)
